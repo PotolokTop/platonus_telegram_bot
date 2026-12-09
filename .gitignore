@@ -1,0 +1,16 @@
+.env
+.env.*
+!.env.example
+accounts/
+data/
+logs/
+*.sqlite*
+*.db*
+*.log*
+*.pem
+*.key
+*.bak
+*.zip
+__pycache__/
+*.py[cod]
+.venv/
