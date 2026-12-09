@@ -236,10 +236,8 @@ class StudentFeaturesMixin(MaterialsMixin):
         if not await self._require_owner(update):
             return
         try:
-            records,note = await self._materials(force=True)
-            documents = [x for x in records if x['kind']=='complete']
-            missing = [x['subject'] for x in records if x['kind']!='complete']
-            warnings = ['Полный PDF не найден: '+x for x in missing]
+            records, _ = await self._materials(force=True)
+            documents, warnings = await self._material_documents(records, force=True)
             await self._umkd_zip(update,context,documents,warnings)
         except PlatonusError as exc:
             await self._reply(update,'⚠️ ' + h(exc))
@@ -249,7 +247,7 @@ class StudentFeaturesMixin(MaterialsMixin):
             await self._reply(update,'🎒 <b>Учебный помощник</b>',keyboard([
                 [button('Сегодня','nav:today'),button('Завтра','nav:tomorrow')],
                 [button('Ближайшая пара','nav:next'),button('Неделя','nav:week')],
-                [button('📚 УМКД PDF','u:home:0'),button('Все PDF в ZIP','nav:umkdall')],
+                [button('📚 Учебные материалы','u:home:0'),button('Все PDF в ZIP','nav:umkdall')],
                 [button('Оценки','nav:grades'),button('Календарь','nav:export')],
                 [button('Настройки','nav:settings')]]))
 

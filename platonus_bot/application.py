@@ -71,7 +71,7 @@ class BotRuntime(GradeViewsMixin, SemesterMixin, StudentFeaturesMixin):
                 BotCommand("status", "состояние бота"),
                 BotCommand("help", "список команд"),
                 BotCommand("menu", "меню с кнопками"),
-                BotCommand("umkd", "скачать PDF УМКД по предмету"),
+                BotCommand("umkd", "скачать материалы по предмету"),
                 BotCommand("umkdall", "все PDF семестра в ZIP"),
                 BotCommand("next", "ближайшая пара"),
                 BotCommand("export", "расписание в календарь"),
@@ -208,8 +208,8 @@ class BotRuntime(GradeViewsMixin, SemesterMixin, StudentFeaturesMixin):
             "/check — немедленно проверить изменения оценок\n"
             "/status — состояние автоматических проверок\n"
             "/menu — меню с кнопками\n"
-            "/umkd — скачать PDF УМКД по предмету\n"
-            "/umkdall — все полные PDF текущего семестра в ZIP\n"
+            "/umkd — скачать материалы по предмету\n"
+            "/umkdall — УМКД и отдельные материалы семестра в ZIP\n"
             "/next — ближайшая пара\n"
             "/export — календарь текущей недели; /export next — следующей\n"
             "/settings — включить/выключить напоминания и изменения расписания",

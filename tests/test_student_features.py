@@ -14,7 +14,7 @@ import httpx
 
 from platonus_bot.application import BotRuntime,build_application
 from platonus_bot.config import Config
-from platonus_bot.materials import parse_records,download_v7,selected_period,_read_bytes,subject_key
+from platonus_bot.materials import parse_sections,parse_records,download_v7,selected_period,_read_bytes,subject_key
 from platonus_bot.models import DaySchedule,Lesson,WeekSchedule
 from platonus_bot.platonus import PlatonusClient,PlatonusError
 from platonus_bot.storage import Storage
@@ -113,6 +113,20 @@ class DownloadTests(unittest.IsolatedAsyncioTestCase):
         await download_v7(c,{'kind':'complete','file_id':'opaque'})
         await download_v7(c,{'kind':'complete','file_id':7})
         self.assertEqual(calls,['/rest/file/downloadFile/opaque/-1','/rest/file/downloadFile/7/-1'])
+
+    async def test_section_uses_the_student_download_route(self):
+        def handler(request):
+            self.assertEqual(request.url.path, '/downloadPdfUmkd')
+            self.assertEqual(dict(request.url.params), {'umkdid': '42', 'fileTypeID': '9'})
+            self.assertEqual(request.headers['token'], 'fixture-token')
+            return httpx.Response(200, content=PDF, headers={'content-type': 'application/pdf'})
+
+        client = await self.client(handler)
+        record = {'subject': 'Физика', 'tutor': '', 'umkd_id': 42}
+        sections = parse_sections(
+            [{'id': 77, 'fileTypeID': 9, 'nameru': 'Практика'}], record, (2026, 1), 'ru',
+        )
+        self.assertEqual(await download_v7(client, sections[0]), PDF)
 
     async def test_pdf_html_json_nonpdf_and_empty_validation(self):
         for data,ctype in [(b'<html>login</html>','text/html'),(b'{"error":"bad"}','application/json'),(b'not pdf','application/octet-stream'),(b'','application/pdf')]:
@@ -218,6 +232,31 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         kwargs=self.context.bot.send_document.call_args.kwargs
         self.assertEqual(kwargs['document'].getvalue(),PDF)
         self.assertEqual(kwargs['filename'],'test.pdf')
+
+    async def test_subject_without_full_pdf_has_sections(self):
+        record = {'umkdID': 42, 'subjectName': 'Физика'}
+        sections = [{'id': 9, 'nameru': 'Материалы для контроля'}]
+        r = self.runtime
+        r.platonus._request_json = AsyncMock(side_effect=[{'records': [record]}, sections])
+        records, _ = await r._materials()
+        _, documents, warnings = await r._subject_documents(records, subject_key('Физика'))
+        self.assertEqual(warnings, [])
+        self.assertEqual([item['name'] for item in documents], ['Материалы для контроля.pdf'])
+
+    async def test_large_zip_splits_without_skipping_pdfs(self):
+        items = [{'subject': 'Физика', 'name': f'{index}.pdf'} for index in range(3)]
+        content = PDF + b'x' * 30000
+        with patch('platonus_bot.materials.LIMIT', 320 * 1024), patch(
+            'platonus_bot.materials.download_v7', new_callable=AsyncMock, return_value=content,
+        ):
+            await self.runtime._umkd_zip(self.update, self.context, items)
+        calls = self.context.bot.send_document.await_args_list
+        self.assertEqual(len(calls), 2)
+        names = []
+        for call in calls:
+            with zipfile.ZipFile(call.kwargs['document']) as archive:
+                names.extend(archive.namelist())
+        self.assertEqual(len(names), 3)
 
     async def test_foreign_chat_cannot_download(self):
         self.update.effective_chat.id=456
