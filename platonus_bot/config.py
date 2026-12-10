@@ -54,6 +54,8 @@ class Config:
     database_path: Path
     request_timeout_seconds: float
     verify_tls: bool
+    rich_grade_cards: bool = False
+
     @property
     def timezone(self) -> ZoneInfo:
         try:
@@ -107,4 +109,5 @@ class Config:
             database_path=database_path,
             request_timeout_seconds=timeout,
             verify_tls=_bool("PLATONUS_VERIFY_TLS", True),
+            rich_grade_cards=_bool("RICH_GRADE_CARDS", False),
         )
