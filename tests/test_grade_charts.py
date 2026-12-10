@@ -4,7 +4,7 @@ import unittest
 
 from PIL import Image
 
-from platonus_bot.grade_charts import build_grade_card, score_grade, score_value
+from platonus_bot.grade_charts import build_grade_card, score_grade, score_value, subject_title
 from platonus_bot.models import GradeEntry
 
 
@@ -38,6 +38,14 @@ class GradeChartTests(unittest.TestCase):
         self.assertEqual(photo["media"], args["chart"].attach_uri)
         with Image.open(BytesIO(args["chart"].input_file_content)) as image:
             self.assertEqual(image.format, "PNG")
+            self.assertEqual(image.getpixel((0, 0)), (16, 18, 24))
+            self.assertEqual(image.getpixel((360, 170)), (16, 18, 24))
+        self.assertLess(html.index("<img"), html.index("<h2>"))
+
+    def test_strip_only_course_code_suffixes(self):
+        self.assertEqual(subject_title("Программирование для IoT(IoTB 4222-8-L)"), "Программирование для IoT")
+        self.assertEqual(subject_title("Программирование RIS-04asb"), "Программирование")
+        self.assertEqual(subject_title("Физика (на английском языке)"), "Физика (на английском языке)")
 
     def test_unpublished_final_is_not_zero(self):
         args = build_grade_card("Тест", "Физика", [], {}, "История")

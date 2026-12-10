@@ -3,6 +3,7 @@
 from colorsys import hsv_to_rgb
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
 from io import BytesIO
+import re
 
 from PIL import Image, ImageDraw, ImageFont
 from telegram import InputFile
@@ -34,29 +35,47 @@ def score_grade(value):
     return next((letter, gpa) for threshold, letter, gpa in GRADE_SCALE if value >= threshold)
 
 
+_COURSE_CODE = r"[^\W\d_]{2,14}(?:-\d[A-Za-z0-9]*(?:-[A-Za-z0-9]+)*|\s+\d{3,8}(?:-[A-Za-z0-9]+)+)"
+
+
+def subject_title(subject):
+    title = subject.strip()
+    suffix = re.search(rf"(?:\s*\({_COURSE_CODE}\)|\s+{_COURSE_CODE})$", title)
+    if suffix:
+        return title[:suffix.start()].rstrip(" -–—") or title
+    return title
+
+
 def _score_color(score):
-    return tuple(round(c * 255) for c in hsv_to_rgb(float(score) / 100 * 0.35, 0.76, 0.77))
+    return tuple(round(c * 255) for c in hsv_to_rgb(float(score) / 100 * 0.35, 0.58, 0.93))
 
 
 def _chart(scores):
-    width = 700
-    image = Image.new("RGB", (width, 330), "#f4f7fa")
+    width, height = 720, 350
+    image = Image.new("RGB", (width * 2, height * 2), "#101218")
     draw = ImageDraw.Draw(image)
-    number_font = ImageFont.load_default(size=52)
-    grade_font = ImageFont.load_default(size=28)
-    for index, score in enumerate(scores, 1):
-        x = width * index // (len(scores) + 1)
-        y, radius, ring_width = 163, 115, 20
+    number_font = ImageFont.load_default(size=104)
+    grade_font = ImageFont.load_default(size=53)
+    scale_font = ImageFont.load_default(size=31)
+    tile_width, gap = 305, 28
+    left = (width - tile_width * len(scores) - gap * (len(scores) - 1)) // 2
+    for index, score in enumerate(scores):
+        tile_left = (left + index * (tile_width + gap)) * 2
+        x, y = tile_left + tile_width, height - 14
+        tile = (tile_left, 30, tile_left + tile_width * 2, (height - 15) * 2)
+        draw.rounded_rectangle(tile, radius=42, fill="#1b1f29")
+        radius, ring_width = 219, 27
         box = (x - radius, y - radius, x + radius, y + radius)
         color = _score_color(score)
-        draw.arc(box, 0, 360, fill="#dce3eb", width=ring_width)
+        draw.arc(box, 0, 360, fill="#394151", width=ring_width)
         if score:
             draw.arc(box, -90, -90 + float(score) * 3.6, fill=color, width=ring_width)
         letter, _ = score_grade(score)
-        draw.text((x, y - 17), score_text(score), font=number_font, anchor="mm", fill="#172b42")
-        draw.text((x, y + 38), f'{letter.replace("−", "-")}  /  100', font=grade_font, anchor="mm", fill=color)
+        draw.text((x, y - 32), score_text(score), font=number_font, anchor="mm", fill="#f8fafc")
+        draw.text((x, y + 65), letter.replace("−", "-"), font=grade_font, anchor="mm", fill=color)
+        draw.text((x, tile[3] - 35), "/ 100", font=scale_font, anchor="mm", fill="#a7b1c1")
     buffer = BytesIO()
-    image.save(buffer, format="PNG")
+    image.resize((width, height), Image.Resampling.LANCZOS).save(buffer, format="PNG")
     return buffer.getvalue()
 
 
@@ -78,12 +97,13 @@ def build_grade_card(student, subject, entries, values, history):
         letter, gpa = score_grade(score)
         rows.append(f"<tr><td>{label}</td><td>{score_text(score)}</td><td>{letter}</td><td>{gpa}</td></tr>")
 
-    html = f"<h2>{h(subject)}</h2><p>{h(student)}</p>"
+    html = ""
     args = {}
     if scores:
         file = InputFile(_chart(scores), filename="grades.png", attach=True)
         html += '<img src="tg://photo?id=grade-chart" alt="Оценки по шкале от 0 до 100"/>'
         args["chart"] = file
+    html += f"<h2>{h(subject_title(subject))}</h2><p>{h(student)}</p>"
     html += (
         '<table bordered compact><tr><th>Показатель</th><th>Из 100</th><th>Буква</th><th>Из 4</th></tr>'
         + "".join(rows) + "</table>"
