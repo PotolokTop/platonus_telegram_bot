@@ -1,5 +1,6 @@
 """Rich Messages for subject cards and the semester overview."""
 
+import asyncio
 from colorsys import hsv_to_rgb
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
 from io import BytesIO
@@ -7,6 +8,7 @@ import re
 
 from PIL import Image, ImageDraw, ImageFont
 from telegram import InputFile
+from telegram.error import BadRequest
 
 from .formatters import h
 
@@ -50,59 +52,81 @@ def _score_color(score):
     return tuple(round(c * 255) for c in hsv_to_rgb(float(score) / 100 * 0.35, 0.58, 0.93))
 
 
-def _chart(scores):
-    width, height = 720, 350
+def _chart_frame(scores, progress):
+    width, height = 720, 302
     image = Image.new("RGB", (width * 2, height * 2), "#101218")
     draw = ImageDraw.Draw(image)
-    number_font = ImageFont.load_default(size=104)
-    grade_font = ImageFont.load_default(size=53)
-    scale_font = ImageFont.load_default(size=31)
-    tile_width, gap = 305, 28
-    left = (width - tile_width * len(scores) - gap * (len(scores) - 1)) // 2
-    for index, score in enumerate(scores):
+    fonts = [ImageFont.load_default(size=size) for size in (77, 40, 32)]
+    number_font, grade_font, label_font = fonts
+    tile_width, gap = 210, 18
+    left = (width - 3 * tile_width - 2 * gap) // 2
+    for index, (label, score) in enumerate(zip(("PK1", "PK2", "EXAM"), scores)):
         tile_left = (left + index * (tile_width + gap)) * 2
-        x, y = tile_left + tile_width, height - 14
-        tile = (tile_left, 30, tile_left + tile_width * 2, (height - 15) * 2)
-        draw.rounded_rectangle(tile, radius=42, fill="#1b1f29")
-        radius, ring_width = 219, 27
+        x, y, radius = tile_left + tile_width, 278, 156
+        tile = (tile_left, 26, tile_left + tile_width * 2, (height - 13) * 2)
+        draw.rounded_rectangle(tile, radius=36, fill="#1b1f29")
+        draw.text((x, 77), label, font=label_font, anchor="mm", fill="#c2cbd7")
         box = (x - radius, y - radius, x + radius, y + radius)
-        color = _score_color(score)
-        draw.arc(box, 0, 360, fill="#394151", width=ring_width)
-        if score:
-            draw.arc(box, -90, -90 + float(score) * 3.6, fill=color, width=ring_width)
-        letter, _ = score_grade(score)
-        draw.text((x, y - 32), score_text(score), font=number_font, anchor="mm", fill="#f8fafc")
-        draw.text((x, y + 65), letter.replace("−", "-"), font=grade_font, anchor="mm", fill=color)
-        draw.text((x, tile[3] - 35), "/ 100", font=scale_font, anchor="mm", fill="#a7b1c1")
+        draw.arc(box, 0, 360, fill="#394151", width=22)
+        if score is None:
+            draw.text((x, y), "–", font=number_font, anchor="mm", fill="#a7b1c1")
+        else:
+            color = _score_color(score)
+            if score and progress:
+                draw.arc(box, -90, -90 + float(score) * progress * 3.6, fill=color, width=22)
+            shown = score_text(score) if progress == 1 else str(int(float(score) * progress))
+            draw.text((x, y - 20), shown, font=number_font, anchor="mm", fill="#f8fafc")
+            letter, _ = score_grade(score)
+            draw.text((x, y + 57), letter.replace("−", "-"), font=grade_font, anchor="mm", fill=color)
+        draw.text((x, 500), "/ 100", font=label_font, anchor="mm", fill="#a7b1c1")
+    return image.resize((width, height), Image.Resampling.LANCZOS)
+
+
+def _chart_file(scores, animate):
     buffer = BytesIO()
-    image.resize((width, height), Image.Resampling.LANCZOS).save(buffer, format="PNG")
-    return buffer.getvalue()
+    if animate:
+        steps = 14
+        frames = [_chart_frame(scores, 1 - (1 - step / steps) ** 2) for step in range(steps + 1)]
+        frames[0].save(
+            buffer, format="GIF", save_all=True, append_images=frames[1:],
+            duration=[80] * steps + [1600], loop=0, optimize=True,
+        )
+        return InputFile(buffer.getvalue(), filename="grades.gif", attach=True)
+    _chart_frame(scores, 1).save(buffer, format="PNG")
+    return InputFile(buffer.getvalue(), filename="grades.png", attach=True)
 
 
-def build_grade_card(student, subject, entries, values, history):
+def build_grade_card(student, subject, entries, values, history, *, animate=True):
     marks = [
         value for entry in entries
         if entry.record_date and (value := score_value(entry.value)) is not None
     ]
     current = sum(marks) / len(marks) if marks else None
     final = score_value(values.get("Итоговая"))
-    metrics = [("Среднее текущих оценок", current), ("Итоговая из Platonus", final)]
+    rk1 = score_value(values.get("РК 1"))
+    rk2 = score_value(values.get("РК 2"))
+    exam = score_value(values.get("Экзамен"))
+    if final is None and exam == 0:
+        exam = None
+    scores = (rk1, rk2, exam)
+    metrics = [
+        ("РК1", rk1), ("РК2", rk2), ("Экзамен", exam),
+        ("Среднее текущих оценок", current), ("Итоговая из Platonus", final),
+    ]
     rows = []
-    scores = []
     for label, score in metrics:
         if score is None:
             rows.append(f"<tr><td>{label}</td><td>—</td><td>—</td><td>—</td></tr>")
             continue
-        scores.append(score)
         letter, gpa = score_grade(score)
         rows.append(f"<tr><td>{label}</td><td>{score_text(score)}</td><td>{letter}</td><td>{gpa}</td></tr>")
 
-    html = ""
-    args = {}
-    if scores:
-        file = InputFile(_chart(scores), filename="grades.png", attach=True)
-        html += '<img src="tg://photo?id=grade-chart" alt="Оценки по шкале от 0 до 100"/>'
-        args["chart"] = file
+    animate = animate and any(scores)
+    args = {"chart": _chart_file(scores, animate)}
+    if animate:
+        html = '<video src="tg://video?id=grade-chart"></video>'
+    else:
+        html = '<img src="tg://photo?id=grade-chart" alt="РК1, РК2 и экзамен по шкале от 0 до 100"/>'
     html += f"<h2>{h(subject_title(subject))}</h2><p>{h(student)}</p>"
     html += (
         '<table bordered compact><tr><th>Показатель</th><th>Из 100</th><th>Буква</th><th>Из 4</th></tr>'
@@ -115,12 +139,29 @@ def build_grade_card(student, subject, entries, values, history):
         html += "<p>" + block.replace("\n", "<br>") + "</p>"
     html += "</details>"
     args["rich_message"] = {"html": html, "skip_entity_detection": True}
-    if scores:
-        args["rich_message"]["media"] = [
-            {"id": "grade-chart", "media": {"type": "photo", "media": args["chart"].attach_uri}},
-        ]
+    args["rich_message"]["media"] = [
+        {
+            "id": "grade-chart",
+            "media": {
+                "type": "animation" if animate else "photo",
+                "media": args["chart"].attach_uri,
+            },
+        },
+    ]
     return args
 
+
+async def send_grade_card(bot, chat_id, student, subject, entries, values, history):
+    payload = await asyncio.to_thread(build_grade_card, student, subject, entries, values, history)
+    try:
+        return await bot.do_api_request("sendRichMessage", api_kwargs={"chat_id": chat_id, **payload})
+    except BadRequest:
+        if payload["rich_message"]["media"][0]["media"]["type"] != "animation":
+            raise
+    payload = await asyncio.to_thread(
+        build_grade_card, student, subject, entries, values, history, animate=False,
+    )
+    return await bot.do_api_request("sendRichMessage", api_kwargs={"chat_id": chat_id, **payload})
 
 
 def build_grade_overview(student, subjects, *, history_complete=True):

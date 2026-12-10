@@ -11,7 +11,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import TelegramError
 
 from .formatters import h
-from .grade_charts import build_grade_card, build_grade_overview, subject_title
+from .grade_charts import build_grade_overview, send_grade_card, subject_title
 from .platonus import PlatonusClient, PlatonusError
 
 LOGGER = logging.getLogger(__name__)
@@ -234,10 +234,10 @@ class GradeViewsMixin:
         if not complete:
             blocks.append("Часть истории журнала недоступна. Попробуй обновить /grades позже.")
         if self.config.rich_grade_cards and complete:
-            card = build_grade_card(name, subject, entries, _grade_values(entries), "\n\n".join(blocks[1:]))
             try:
-                await context.bot.do_api_request(
-                    "sendRichMessage", api_kwargs={"chat_id": update.effective_chat.id, **card},
+                await send_grade_card(
+                    context.bot, update.effective_chat.id, name, subject, entries,
+                    _grade_values(entries), "\n\n".join(blocks[1:]),
                 )
                 return
             except TelegramError as exc:

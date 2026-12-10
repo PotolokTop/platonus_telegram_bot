@@ -29,7 +29,7 @@ class GradeChartTests(unittest.TestCase):
             GradeEntry("2", "Физика", "Дата", "90", "2026-10-02"),
             GradeEntry("3", "Физика", "Дата", "н", "2026-10-03"),
         ]
-        args = build_grade_card("Тест", "<Физика>", rows, {"Итоговая": "96,5"}, "История")
+        args = build_grade_card("Тест", "<Физика>", rows, {"Итоговая": "96,5"}, "История", animate=False)
         html = args["rich_message"]["html"]
         self.assertIn("&lt;Физика&gt;", html)
         self.assertIn("<td>45</td><td>FX</td>", html)
@@ -39,7 +39,7 @@ class GradeChartTests(unittest.TestCase):
         with Image.open(BytesIO(args["chart"].input_file_content)) as image:
             self.assertEqual(image.format, "PNG")
             self.assertEqual(image.getpixel((0, 0)), (16, 18, 24))
-            self.assertEqual(image.getpixel((360, 170)), (16, 18, 24))
+            self.assertEqual(image.getpixel((246, 170)), (16, 18, 24))
         self.assertLess(html.index("<img"), html.index("<h2>"))
 
     def test_strip_only_course_code_suffixes(self):
@@ -49,7 +49,7 @@ class GradeChartTests(unittest.TestCase):
 
     def test_unpublished_final_is_not_zero(self):
         args = build_grade_card("Тест", "Физика", [], {}, "История")
-        self.assertNotIn("chart", args)
+        self.assertEqual(args["rich_message"]["media"][0]["media"]["type"], "photo")
         self.assertIn("Итоговая из Platonus</td><td>—", args["rich_message"]["html"])
         for raw in (None, "NaN", "-1", "100.01"):
             self.assertIsNone(score_value(raw))
@@ -66,3 +66,17 @@ class GradeChartTests(unittest.TestCase):
         self.assertIn("Итоги выставлены</b> · 1 из 2", html)
         self.assertIn("95 / —</td><td>—</td><td>— / —", html)
         self.assertIn("0 / <b>90 A−</b>", html)
+
+    def test_rk_and_exam_generate_an_animation(self):
+        values = {"РК 1": "69.5", "РК 2": "95", "Экзамен": "0"}
+        args = build_grade_card("Тест", "Физика", [], values, "История")
+        rich = args["rich_message"]
+        self.assertEqual(rich["media"][0]["media"]["type"], "animation")
+        self.assertIn("РК1</td><td>69,5</td>", rich["html"])
+        self.assertIn("Экзамен</td><td>—</td>", rich["html"])
+        with Image.open(BytesIO(args["chart"].input_file_content)) as image:
+            self.assertEqual(image.format, "GIF")
+            self.assertGreater(image.n_frames, 1)
+            first = image.convert("RGB")
+            image.seek(image.n_frames - 1)
+            self.assertNotEqual(first.tobytes(), image.convert("RGB").tobytes())
