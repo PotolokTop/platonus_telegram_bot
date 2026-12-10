@@ -4,7 +4,7 @@ import unittest
 
 from PIL import Image
 
-from platonus_bot.grade_charts import build_grade_card, score_grade, score_value, subject_title
+from platonus_bot.grade_charts import build_grade_card, build_grade_overview, score_grade, score_value, subject_title
 from platonus_bot.models import GradeEntry
 
 
@@ -53,3 +53,16 @@ class GradeChartTests(unittest.TestCase):
         self.assertIn("Итоговая из Platonus</td><td>—", args["rich_message"]["html"])
         for raw in (None, "NaN", "-1", "100.01"):
             self.assertIsNone(score_value(raw))
+
+    def test_overview_keeps_missing_marks_out_of_averages(self):
+        rows = [
+            ("<Тест>(BKT 4302-13--L)", {"РК 1": "95", "Экзамен": "0"}),
+            ("Алгебра", {"РК 1": "90", "РК 2": "96", "Экзамен": "0", "Итоговая": "90"}),
+        ]
+        html = build_grade_overview("Мои оценки", rows)["html"]
+        self.assertIn("&lt;Тест&gt;", html)
+        self.assertNotIn("BKT", html)
+        self.assertIn("93 из 100 · предметов: 1 из 2", html)
+        self.assertIn("Итоги выставлены</b> · 1 из 2", html)
+        self.assertIn("95 / —</td><td>—</td><td>— / —", html)
+        self.assertIn("0 / <b>90 A−</b>", html)

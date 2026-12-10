@@ -1,4 +1,4 @@
-"""Subject grade cards for the experimental Rich Messages view."""
+"""Rich Messages for subject cards and the semester overview."""
 
 from colorsys import hsv_to_rgb
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
@@ -35,7 +35,7 @@ def score_grade(value):
     return next((letter, gpa) for threshold, letter, gpa in GRADE_SCALE if value >= threshold)
 
 
-_COURSE_CODE = r"[^\W\d_]{2,14}(?:-\d[A-Za-z0-9]*(?:-[A-Za-z0-9]+)*|\s+\d{3,8}(?:-[A-Za-z0-9]+)+)"
+_COURSE_CODE = r"[^\W\d_]{2,14}(?:-\d[A-Za-z0-9]*(?:-[A-Za-z0-9]+)*|\s+\d{3,8}(?:-+[A-Za-z0-9]+)+)"
 
 
 def subject_title(subject):
@@ -120,3 +120,55 @@ def build_grade_card(student, subject, entries, values, history):
             {"id": "grade-chart", "media": {"type": "photo", "media": args["chart"].attach_uri}},
         ]
     return args
+
+
+
+def build_grade_overview(student, subjects, *, history_complete=True):
+    """Render semester results without treating missing marks as zeros."""
+    rows = []
+    rk_averages = []
+    finals = []
+
+    def mark(value):
+        return "—" if value is None else score_text(value)
+
+    for subject, values in subjects:
+        rk1 = score_value(values.get("РК 1"))
+        rk2 = score_value(values.get("РК 2"))
+        exam = score_value(values.get("Экзамен"))
+        final = score_value(values.get("Итоговая"))
+        average = None
+        if rk1 is not None and rk2 is not None:
+            average = (rk1 + rk2) / 2
+            rk_averages.append(average)
+        if final is not None:
+            finals.append(final)
+        elif exam == 0:
+            # Platonus uses zero as the exam placeholder before the result is published.
+            exam = None
+        final_label = "—" if final is None else f"<b>{mark(final)} {score_grade(final)[0]}</b>"
+        rows.append(
+            f"<tr><td>{h(subject_title(subject))}</td><td>{mark(rk1)} / {mark(rk2)}</td>"
+            f"<td>{mark(average)}</td><td>{mark(exam)} / {final_label}</td></tr>"
+        )
+
+    count = len(rows)
+    html = f"<h2>Оценки за семестр</h2><p>{h(student)}</p>"
+    if not count:
+        return {"html": html + "<p>В журнале пока нет оценок.</p>", "skip_entity_detection": True}
+
+    indicators = [f"<b>Итоги выставлены</b> · {len(finals)} из {count}"]
+    if rk_averages:
+        overall = sum(rk_averages) / len(rk_averages)
+        indicators.append(f"<b>Средний балл РК</b> · {mark(overall)} из 100 · предметов: {len(rk_averages)} из {count}")
+    if finals:
+        indicators.append(f"<b>Средний итог</b> · {mark(sum(finals) / len(finals))} из 100")
+    html += "<p>" + "<br>".join(indicators) + "</p>"
+    html += (
+        '<table bordered striped compact><tr><th>Предмет</th><th>РК1 / РК2</th>'
+        '<th>Ср. РК</th><th>Экз. / итог</th></tr>' + "".join(rows) + "</table>"
+    )
+    if not history_complete:
+        html += "<p>Часть истории недоступна. Открой /grades ещё раз позже.</p>"
+    html += "<p>Выбери предмет, чтобы увидеть диаграммы и историю оценок.</p>"
+    return {"html": html, "skip_entity_detection": True}

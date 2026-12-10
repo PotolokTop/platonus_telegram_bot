@@ -11,7 +11,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import TelegramError
 
 from .formatters import h
-from .grade_charts import build_grade_card
+from .grade_charts import build_grade_card, build_grade_overview, subject_title
 from .platonus import PlatonusClient, PlatonusError
 
 LOGGER = logging.getLogger(__name__)
@@ -190,9 +190,22 @@ class GradeViewsMixin:
         context.user_data[f"grades:{account}"] = (view, name, subjects, period, complete)
         names = sorted(subjects, key=str.casefold)
         keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton(subject[:60], callback_data=f"grade:{account}:{view}:{index}")]
+            [InlineKeyboardButton(subject_title(subject)[:60], callback_data=f"grade:{account}:{view}:{index}")]
             for index, subject in enumerate(names)
         ]) if names else None
+        if self.config.rich_grade_cards:
+            overview = build_grade_overview(
+                name, [(subject, _grade_values(subjects[subject])) for subject in names],
+                history_complete=complete,
+            )
+            params = {"chat_id": update.effective_chat.id, "rich_message": overview}
+            if keyboard is not None:
+                params["reply_markup"] = keyboard
+            try:
+                await context.bot.do_api_request("sendRichMessage", api_kwargs=params)
+                return
+            except TelegramError as exc:
+                LOGGER.warning("Сводка оценок недоступна: %s", type(exc).__name__)
         sections = [f"📊 <b>{h(name)} · текущий семестр</b>"]
         if not complete:
             sections.append("Часть истории недоступна. Открой /grades ещё раз позже.")
