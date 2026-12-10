@@ -4,13 +4,21 @@ import asyncio
 from colorsys import hsv_to_rgb
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
 from io import BytesIO
+import logging
+from pathlib import Path
 import re
+import subprocess
+from tempfile import TemporaryDirectory
 
+from imageio_ffmpeg import get_ffmpeg_exe
 from PIL import Image, ImageDraw, ImageFont
 from telegram import InputFile
 from telegram.error import BadRequest
 
 from .formatters import h
+
+LOGGER = logging.getLogger(__name__)
+CHART_SIZE = (720, 302)
 
 # Table 1 of KarTU's academic policy, 30 June 2026. Compare the original score.
 GRADE_SCALE = (
@@ -53,7 +61,7 @@ def _score_color(score):
 
 
 def _chart_frame(scores, progress):
-    width, height = 720, 302
+    width, height = CHART_SIZE
     image = Image.new("RGB", (width * 2, height * 2), "#101218")
     draw = ImageDraw.Draw(image)
     fonts = [ImageFont.load_default(size=size) for size in (77, 40, 32)]
@@ -82,18 +90,42 @@ def _chart_frame(scores, progress):
     return image.resize((width, height), Image.Resampling.LANCZOS)
 
 
-def _chart_file(scores, animate):
+def _chart_file(scores):
     buffer = BytesIO()
-    if animate:
-        steps = 14
-        frames = [_chart_frame(scores, 1 - (1 - step / steps) ** 2) for step in range(steps + 1)]
-        frames[0].save(
-            buffer, format="GIF", save_all=True, append_images=frames[1:],
-            duration=[80] * steps + [1600], loop=0, optimize=True,
-        )
-        return InputFile(buffer.getvalue(), filename="grades.gif", attach=True)
     _chart_frame(scores, 1).save(buffer, format="PNG")
     return InputFile(buffer.getvalue(), filename="grades.png", attach=True)
+
+
+def _chart_video(scores):
+    width, height = CHART_SIZE
+    fps = 30
+    steps = 45
+    with TemporaryDirectory(prefix="platonus-grade-") as directory:
+        path = Path(directory) / "grades.mp4"
+        command = [
+            get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-f", "rawvideo", "-pixel_format", "rgb24", "-video_size", f"{width}x{height}",
+            "-framerate", str(fps), "-i", "pipe:0",
+            "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast",
+            "-c:a", "aac", "-shortest", "-movflags", "+faststart", str(path),
+        ]
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL) as encoder:
+            for step in range(steps):
+                progress = 1 - (1 - step / steps) ** 2
+                encoder.stdin.write(_chart_frame(scores, progress).tobytes())
+            final_frame = _chart_frame(scores, 1).tobytes()
+            for _ in range(fps):
+                encoder.stdin.write(final_frame)
+            encoder.stdin.close()
+            try:
+                status = encoder.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                encoder.kill()
+                raise
+            if status != 0:
+                raise RuntimeError("Не удалось закодировать видео оценок.")
+        return InputFile(path.read_bytes(), filename="grades.mp4", attach=True)
 
 
 def build_grade_card(student, subject, entries, values, history, *, animate=True):
@@ -121,12 +153,9 @@ def build_grade_card(student, subject, entries, values, history, *, animate=True
         letter, gpa = score_grade(score)
         rows.append(f"<tr><td>{label}</td><td>{score_text(score)}</td><td>{letter}</td><td>{gpa}</td></tr>")
 
-    animate = animate and any(scores)
-    args = {"chart": _chart_file(scores, animate)}
-    if animate:
-        html = '<video src="tg://video?id=grade-chart"></video>'
-    else:
-        html = '<img src="tg://photo?id=grade-chart" alt="РК1, РК2 и экзамен по шкале от 0 до 100"/>'
+    args = {"chart": _chart_file(scores)}
+    media = [{"id": "grade-chart", "media": {"type": "photo", "media": args["chart"].attach_uri}}]
+    html = '<img src="tg://photo?id=grade-chart" alt="РК1, РК2 и экзамен по шкале от 0 до 100"/>'
     html += f"<h2>{h(subject_title(subject))}</h2><p>{h(student)}</p>"
     html += (
         '<table bordered compact><tr><th>Показатель</th><th>Из 100</th><th>Буква</th><th>Из 4</th></tr>'
@@ -134,20 +163,25 @@ def build_grade_card(student, subject, entries, values, history, *, animate=True
     )
     if current is not None:
         html += f"<p>Текущий балл — среднее по числовым оценкам из журнала ({len(marks)}).</p>"
+    if animate and any(scores):
+        try:
+            args["clip"] = _chart_video(scores)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            LOGGER.warning("Видео оценок недоступно: %s", type(exc).__name__)
+        else:
+            media.append({
+                "id": "grade-clip",
+                "media": {
+                    "type": "video", "media": args["clip"].attach_uri, "supports_streaming": True,
+                    "width": CHART_SIZE[0], "height": CHART_SIZE[1],
+                },
+            })
+            html += '<details><summary>Посмотреть заполнение диаграмм</summary><video src="tg://video?id=grade-clip"></video></details>'
     html += "<details><summary>РК, экзамен и история оценок</summary>"
     for block in history.split("\n\n"):
         html += "<p>" + block.replace("\n", "<br>") + "</p>"
     html += "</details>"
-    args["rich_message"] = {"html": html, "skip_entity_detection": True}
-    args["rich_message"]["media"] = [
-        {
-            "id": "grade-chart",
-            "media": {
-                "type": "animation" if animate else "photo",
-                "media": args["chart"].attach_uri,
-            },
-        },
-    ]
+    args["rich_message"] = {"html": html, "skip_entity_detection": True, "media": media}
     return args
 
 
@@ -156,7 +190,7 @@ async def send_grade_card(bot, chat_id, student, subject, entries, values, histo
     try:
         return await bot.do_api_request("sendRichMessage", api_kwargs={"chat_id": chat_id, **payload})
     except BadRequest:
-        if payload["rich_message"]["media"][0]["media"]["type"] != "animation":
+        if "clip" not in payload:
             raise
     payload = await asyncio.to_thread(
         build_grade_card, student, subject, entries, values, history, animate=False,
