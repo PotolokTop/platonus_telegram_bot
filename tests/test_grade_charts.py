@@ -67,12 +67,14 @@ class GradeChartTests(unittest.TestCase):
         self.assertIn("95 / —</td><td>—</td><td>— / —", html)
         self.assertIn("0 / <b>90 A−</b>", html)
 
-    def test_rk_and_exam_offer_a_video_under_the_static_chart(self):
+    def test_rk_and_exam_use_inline_video_with_a_final_frame_cover(self):
         values = {"РК 1": "69.5", "РК 2": "95", "Экзамен": "0"}
         args = build_grade_card("Тест", "Физика", [], values, "История")
         rich = args["rich_message"]
-        self.assertEqual([row["media"]["type"] for row in rich["media"]], ["photo", "video"])
-        self.assertIn("<details><summary>Посмотреть заполнение диаграмм</summary><video", rich["html"])
+        self.assertEqual([row["media"]["type"] for row in rich["media"]], ["video"])
+        self.assertTrue(rich["html"].startswith('<video src="tg://video?id=grade-clip">'))
+        self.assertNotIn("<img", rich["html"])
+        self.assertEqual(rich["media"][0]["media"]["cover"], args["chart"].attach_uri)
         self.assertEqual(args["clip"].input_file_content[4:8], b"ftyp")
         self.assertIn("РК1</td><td>69,5</td>", rich["html"])
         self.assertIn("Экзамен</td><td>—</td>", rich["html"])

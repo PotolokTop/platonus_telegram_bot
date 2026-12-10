@@ -156,6 +156,20 @@ def build_grade_card(student, subject, entries, values, history, *, animate=True
     args = {"chart": _chart_file(scores)}
     media = [{"id": "grade-chart", "media": {"type": "photo", "media": args["chart"].attach_uri}}]
     html = '<img src="tg://photo?id=grade-chart" alt="РК1, РК2 и экзамен по шкале от 0 до 100"/>'
+    if animate and any(scores):
+        try:
+            args["clip"] = _chart_video(scores)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            LOGGER.warning("Видео оценок недоступно: %s", type(exc).__name__)
+        else:
+            media = [{
+                "id": "grade-clip",
+                "media": {
+                    "type": "video", "media": args["clip"].attach_uri, "supports_streaming": True,
+                    "cover": args["chart"].attach_uri, "width": CHART_SIZE[0], "height": CHART_SIZE[1],
+                },
+            }]
+            html = '<video src="tg://video?id=grade-clip"></video>'
     html += f"<h2>{h(subject_title(subject))}</h2><p>{h(student)}</p>"
     html += (
         '<table bordered compact><tr><th>Показатель</th><th>Из 100</th><th>Буква</th><th>Из 4</th></tr>'
@@ -163,20 +177,6 @@ def build_grade_card(student, subject, entries, values, history, *, animate=True
     )
     if current is not None:
         html += f"<p>Текущий балл — среднее по числовым оценкам из журнала ({len(marks)}).</p>"
-    if animate and any(scores):
-        try:
-            args["clip"] = _chart_video(scores)
-        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-            LOGGER.warning("Видео оценок недоступно: %s", type(exc).__name__)
-        else:
-            media.append({
-                "id": "grade-clip",
-                "media": {
-                    "type": "video", "media": args["clip"].attach_uri, "supports_streaming": True,
-                    "width": CHART_SIZE[0], "height": CHART_SIZE[1],
-                },
-            })
-            html += '<details><summary>Посмотреть заполнение диаграмм</summary><video src="tg://video?id=grade-clip"></video></details>'
     html += "<details><summary>РК, экзамен и история оценок</summary>"
     for block in history.split("\n\n"):
         html += "<p>" + block.replace("\n", "<br>") + "</p>"

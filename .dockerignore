@@ -2,3 +2,4 @@
 !requirements.txt
 !platonus_bot/
 !platonus_bot/**/*.py
+!platonus_bot/miniweb/**

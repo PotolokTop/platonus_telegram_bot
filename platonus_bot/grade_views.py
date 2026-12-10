@@ -12,6 +12,7 @@ from telegram.error import TelegramError
 
 from .formatters import h
 from .grade_charts import build_grade_overview, send_grade_card, subject_title
+from .grade_mini_app import grade_data
 from .platonus import PlatonusClient, PlatonusError
 
 LOGGER = logging.getLogger(__name__)
@@ -189,10 +190,18 @@ class GradeViewsMixin:
         view = secrets.token_hex(6)
         context.user_data[f"grades:{account}"] = (view, name, subjects, period, complete)
         names = sorted(subjects, key=str.casefold)
-        keyboard = InlineKeyboardMarkup([
+        buttons = [
             [InlineKeyboardButton(subject_title(subject)[:60], callback_data=f"grade:{account}:{view}:{index}")]
             for index, subject in enumerate(names)
-        ]) if names else None
+        ]
+        if self._grade_mini_app.url:
+            mini_button = self._grade_mini_app.button(
+                update.effective_chat.id,
+                grade_data(name, {subject: subjects[subject] for subject in names}, _grade_values),
+            )
+            if mini_button is not None:
+                buttons.insert(0, [mini_button])
+        keyboard = InlineKeyboardMarkup(buttons) if buttons else None
         if self.config.rich_grade_cards:
             overview = build_grade_overview(
                 name, [(subject, _grade_values(subjects[subject])) for subject in names],

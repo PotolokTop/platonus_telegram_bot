@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import logging
+import os
 import sys
 from datetime import date, datetime, time, timedelta, timezone
 from logging.handlers import RotatingFileHandler
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from telegram import BotCommand, Update
+from telegram.error import TelegramError
 from telegram.constants import ChatAction, ChatType, ParseMode
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
 from telegram.request import HTTPXRequest
@@ -24,7 +26,9 @@ from .formatters import (
     h,
     split_html,
 )
+from .grade_mini_app import GradeMiniApp
 from .grade_views import GradeViewsMixin
+from .help_message import help_content, help_keyboard
 from .semester import SemesterMixin
 from .student_features import StudentFeaturesMixin
 from .models import GradeChange, GradeEntry
@@ -50,6 +54,9 @@ class BotRuntime(GradeViewsMixin, SemesterMixin, StudentFeaturesMixin):
             timeout_seconds=config.request_timeout_seconds,
             verify_tls=config.verify_tls,
             timezone=config.timezone,
+        )
+        self._grade_mini_app = GradeMiniApp(
+            os.getenv("GRADE_MINI_APP_URL", ""), config.telegram_bot_token, self.owner_chat_id,
         )
         self._grade_lock = asyncio.Lock()
         self._grade_delivery_lock = asyncio.Lock()
@@ -108,9 +115,11 @@ class BotRuntime(GradeViewsMixin, SemesterMixin, StudentFeaturesMixin):
                             name="semester_backup")
         queue.run_repeating(self.scheduled_exams, interval=60, first=10,
                             name="exam_reminders")
+        self._grade_mini_app.start()
         LOGGER.info("Бот запущен, часовой пояс: %s", self.config.timezone_name)
 
     async def post_shutdown(self, application: Application) -> None:
+        await asyncio.to_thread(self._grade_mini_app.stop)
         await self.platonus.close()
         self.storage.close()
 
@@ -197,23 +206,23 @@ class BotRuntime(GradeViewsMixin, SemesterMixin, StudentFeaturesMixin):
     async def help(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._require_owner(update):
             return
-        await self._reply(
-            update,
-            "<b>Команды</b>\n"
-            "/today — расписание на сегодня\n"
-            "/tomorrow — расписание на завтра\n"
-            "/week — текущая учебная неделя целиком\n"
-            "/grades — все найденные оценки\n"
-            "/exams — расписание экзаменов и итоговой аттестации\n"
-            "/check — немедленно проверить изменения оценок\n"
-            "/status — состояние автоматических проверок\n"
-            "/menu — меню с кнопками\n"
-            "/umkd — скачать материалы по предмету\n"
-            "/umkdall — УМКД и отдельные материалы семестра в ZIP\n"
-            "/next — ближайшая пара\n"
-            "/export — календарь текущей недели; /export next — следующей\n"
-            "/settings — включить/выключить напоминания и изменения расписания",
+        rich, plain = help_content(
+            mini_app=self._grade_mini_app.server is not None,
+            extra_materials=True,
+            exam_changes=True,
         )
+        keyboard = help_keyboard()
+        try:
+            await context.bot.do_api_request(
+                "sendRichMessage", api_kwargs={
+                    "chat_id": update.effective_chat.id,
+                    "rich_message": {"html": rich},
+                    "reply_markup": keyboard,
+                },
+            )
+        except TelegramError as exc:
+            LOGGER.warning("Rich-помощь недоступна: %s", type(exc).__name__)
+            await self._reply(update, plain, reply_markup=keyboard)
 
     def _with_schedule_source(self, text, backup_at, *, week=False):
         if backup_at is None:
