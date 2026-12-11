@@ -4,6 +4,15 @@ const app = window.Telegram?.WebApp;
 const host = document.querySelector("#subjects");
 const status = document.querySelector("#summary");
 const points = new Intl.NumberFormat("ru", { maximumFractionDigits: 2, roundingMode: "trunc" });
+function applyColorScheme() {
+  if (app?.colorScheme === "light" || app?.colorScheme === "dark") {
+    document.documentElement.style.colorScheme = app.colorScheme;
+  }
+}
+
+applyColorScheme();
+app?.onEvent("themeChanged", applyColorScheme);
+
 const scale = [[95,"A"],[90,"A−"],[85,"B+"],[80,"B"],[75,"B−"],[70,"C+"],[65,"C"],[60,"C−"],[55,"D+"],[50,"D"],[25,"FX"],[0,"F"]];
 
 function element(tag, text, style) {
@@ -22,7 +31,7 @@ function metric(label, score) {
   const ring = element("div", undefined, "ring");
   const value = element("span", score === null ? "—" : points.format(score), "ring-value");
   ring.append(value);
-  root.append(element("span", label), ring, element("span", letter(score), "grade"));
+  root.append(element("span", label), ring, element("span", score === null ? "" : letter(score), "grade"));
   if (score !== null) ring.style.setProperty("--arc", `hsl(${score * 1.22} 63% 48%)`);
   function play() {
     if (score === null || matchMedia("(prefers-reduced-motion: reduce)").matches) {
@@ -44,14 +53,17 @@ function render(data) {
   document.querySelector("#student").textContent = data.student;
   const finished = data.subjects.filter(item => item.final !== null).length;
   status.textContent = data.subjects.length
-    ? `Предметов: ${data.subjects.length} · итог выставлен: ${finished}`
+    ? `Итоги выставлены по ${finished} из ${data.subjects.length} предметов`
     : "В журнале пока нет оценок.";
   data.subjects.forEach((item) => {
     const subject = element("details", undefined, "subject");
     const heading = element("summary");
     const result = element("span", undefined, "subject-result");
     if (item.final !== null) result.append(element("b", `${points.format(item.final)} · ${letter(item.final)}`));
-    else result.append(element("span", "Итог —"));
+    else {
+      result.append(element("span", "—"));
+      result.setAttribute("aria-label", "Итог не выставлен");
+    }
     heading.append(element("span", item.title, "subject-name"), result);
     const card = element("div", undefined, "card");
     const grid = element("div", undefined, "rings");
