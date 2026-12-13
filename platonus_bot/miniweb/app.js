@@ -50,6 +50,7 @@ function metric(label, score) {
 }
 
 function render(data) {
+  host.replaceChildren();
   document.querySelector("#student").textContent = data.student;
   const finished = data.subjects.filter(item => item.final !== null).length;
   status.textContent = data.subjects.length
@@ -100,27 +101,171 @@ function render(data) {
   });
 }
 
+
+async function post(path, data) {
+  const response = await fetch(path, {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({...data, initData: app.initData}),
+    cache: "no-store"
+  });
+  const result = await response.json();
+  if (!response.ok) {
+    const error = new Error(result.error ?? "Не удалось выполнить запрос. Попробуй ещё раз.");
+    error.status = response.status;
+    throw error;
+  }
+  return result;
+}
+
+function accountRequest(action, data = {}) {
+  return post("api/accounts", {...data, action});
+}
+
+let journalRequest = 0;
+async function showJournal(path, data) {
+  const request = ++journalRequest;
+  host.replaceChildren();
+  document.querySelector("#student").textContent = "";
+  status.textContent = "Загружаем журнал…";
+  try {
+    const journal = await post(path, data);
+    if (request === journalRequest) render(journal);
+  } catch (error) {
+    if (request !== journalRequest) return;
+    status.textContent = error.status === 403 ? "Доступ к журналу недоступен."
+      : error.status === 404 && data.view ? "Ссылка устарела. Открой /grades заново."
+      : "Журнал временно недоступен. Попробуй открыть его ещё раз.";
+  }
+}
+
+function accountField(label, name, type = "text") {
+  const row = element("label", label);
+  const input = element("input");
+  input.name = name;
+  input.type = type;
+  input.required = true;
+  row.append(input);
+  return row;
+}
+
+function actionForm(fields, actions, feedback) {
+  const form = element("form");
+  for (const field of fields) form.append(field);
+  for (const [name, label] of actions) {
+    const button = element("button", label);
+    button.type = "submit";
+    button.value = name;
+    form.append(button);
+  }
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const button = event.submitter;
+    if (!button || button.disabled) return;
+    const data = Object.fromEntries(new FormData(form));
+    const password = form.querySelector('[type="password"]');
+    if (password) password.value = "";
+    for (const control of form.querySelectorAll("button")) control.disabled = true;
+    feedback.textContent = "Сохраняем…";
+    try {
+      await accountRequest(button.value, data);
+      feedback.textContent = "Готово.";
+      form.reset();
+      await loadAccounts();
+    } catch (error) {
+      feedback.textContent = error.status === 502 ? "Platonus не подтвердил вход." : error.message;
+    } finally {
+      for (const control of form.querySelectorAll("button")) control.disabled = false;
+    }
+  });
+  return form;
+}
+
+async function loadAccounts() {
+  const info = await accountRequest("list");
+  const panel = document.querySelector("#accounts");
+  panel.replaceChildren();
+  const feedback = element("p");
+  feedback.setAttribute("role", "status");
+
+  if (info.owner) {
+    if (info.students.length) {
+      const selector = element("select");
+      selector.setAttribute("aria-label", "Чей журнал открыть");
+      const own = element("option", "Мои оценки");
+      own.value = "";
+      selector.append(own);
+      for (const profile of info.students) {
+        const option = element("option", profile.name);
+        option.value = profile.telegram_id;
+        selector.append(option);
+      }
+      selector.addEventListener("change", () => {
+        if (selector.value) showJournal("api/accounts", {action: "journal", student: selector.value});
+        else showJournal("api/snapshot", {view: null});
+      });
+      panel.append(selector);
+    }
+    const settings = element("details");
+    settings.append(element("summary", "Доступ к журналам"));
+    const invitationId = accountField("Telegram ID", "student");
+    invitationId.lastChild.inputMode = "numeric";
+    const blockId = accountField("Telegram ID для блокировки", "student");
+    blockId.lastChild.inputMode = "numeric";
+    settings.append(
+      actionForm([invitationId, accountField("Имя", "name")], [["invite", "Пригласить"]], feedback),
+      actionForm([blockId], [["block", "Заблокировать"]], feedback),
+      feedback
+    );
+    panel.append(settings);
+    await showJournal("api/snapshot", {view: null});
+    return;
+  }
+
+  if (!info.linked) {
+    const login = accountField("Логин Platonus", "login");
+    login.lastChild.autocomplete = "username";
+    const password = accountField("Пароль Platonus", "password", "password");
+    password.lastChild.autocomplete = "current-password";
+    panel.append(actionForm([login, password], [["link", "Привязать Platonus"]], feedback), feedback);
+    status.textContent = "";
+    return;
+  }
+
+  const share = element("button", info.shared ? "Отозвать доступ владельца" : "Разрешить владельцу просмотр");
+  share.type = "button";
+  share.addEventListener("click", async () => {
+    share.disabled = true;
+    try {
+      await accountRequest("share", {enabled: !info.shared});
+      await loadAccounts();
+    } catch (error) {
+      feedback.textContent = error.message;
+    } finally {
+      share.disabled = false;
+    }
+  });
+  panel.append(share, feedback);
+  await showJournal("api/accounts", {action: "journal"});
+}
+
 async function load() {
   app?.ready();
   app?.expand();
   const view = new URLSearchParams(location.search).get("view");
-  if (!app?.initData || !view) {
+  if (!app?.initData) {
     status.textContent = "Открой оценки кнопкой в личном чате с ботом.";
     return;
   }
+  if (view) {
+    await showJournal("api/snapshot", {view});
+    return;
+  }
   try {
-    const response = await fetch("api/snapshot", {
-      method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({initData: app.initData, view}), cache: "no-store",
-    });
-    if (!response.ok) {
-      status.textContent = response.status === 403 ? "Доступ к оценкам не подтверждён."
-        : "Ссылка устарела. Открой /grades заново.";
-      return;
-    }
-    render(await response.json());
-  } catch {
-    status.textContent = "Не удалось подключиться. Проверь Tailscale и открой страницу заново.";
+    await loadAccounts();
+  } catch (error) {
+    if (error.status === 404) await showJournal("api/snapshot", {view: null});
+    else status.textContent = error.status === 403 ? "Доступ к журналу недоступен." : error.message;
   }
 }
 

@@ -111,6 +111,51 @@ def format_grade_history(entries, period):
 
 
 class GradeViewsMixin:
+    async def _owner_journal(self):
+        async with self._grade_lock:
+            entries = await self.platonus.get_grades()
+            if not self.platonus.grade_history_complete:
+                raise PlatonusError("Журнал загрузился частично")
+        subjects = {}
+        for entry in entries:
+            subjects.setdefault(entry.subject, []).append(entry)
+        return grade_data("Мои оценки", subjects, _grade_values)
+
+    def _student_client(self, login, password):
+        cfg = self.config
+        client = PlatonusClient(
+            cfg.platonus_base_url, login, password, language_code=cfg.language_code,
+            language_id=cfg.language_id, timeout_seconds=cfg.request_timeout_seconds,
+            verify_tls=cfg.verify_tls, timezone=cfg.timezone,
+        )
+        client.share_request_pause(self.platonus)
+        return client
+
+    async def _verify_student_login(self, login, password):
+        client = self._student_client(login, password)
+        try:
+            await client.login()
+        finally:
+            await client.close()
+
+    async def _load_student_grades(self, account):
+        client = self._student_client(account.login, account.password)
+        try:
+            async with self._grade_lock:
+                entries = await client.get_grades()
+                if not client.grade_history_complete or not client.last_academic_period:
+                    raise PlatonusError("Журнал загрузился частично")
+                return ":".join(client.last_academic_period), entries
+        finally:
+            await client.close()
+
+    async def _student_journal(self, account):
+        _, entries = await self._load_student_grades(account)
+        subjects = {}
+        for entry in entries:
+            subjects.setdefault(entry.subject, []).append(entry)
+        return grade_data(account.profile.name, subjects, _grade_values)
+
     def _grade_accounts(self):
         path = Path(os.getenv("STUDENT_ACCOUNTS_PATH", "/app/accounts/students.json"))
         accounts = {"main": ("Мои оценки", "", "")}

@@ -87,3 +87,29 @@ summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; 
 .history li:last-child { border-bottom: 0; }
 .history time, .history span { color: var(--muted); font-size: .875rem; overflow-wrap: anywhere; }
 .history b { font-variant-numeric: tabular-nums; }
+
+#accounts:not(:empty) {
+  display: grid;
+  gap: .65rem;
+  padding: .85rem 1rem;
+  margin-bottom: 1rem;
+  border: 1px solid var(--rule);
+  border-radius: .85rem;
+  background: var(--surface);
+}
+#accounts summary { cursor: pointer; color: var(--accent); }
+#accounts form { display: grid; gap: .5rem; margin-top: .65rem; }
+#accounts label { display: grid; gap: .2rem; }
+#accounts p { margin: .25rem 0 0; color: var(--muted); }
+#accounts p:empty { display: none; }
+#accounts :is(button, select, input) {
+  min-width: 0;
+  min-height: 2.5rem;
+  padding: .4rem .65rem;
+  border: 1px solid var(--rule);
+  border-radius: .45rem;
+  font: inherit;
+  color: var(--ink);
+  background: var(--canvas);
+}
+#accounts button { color: var(--accent); cursor: pointer; }

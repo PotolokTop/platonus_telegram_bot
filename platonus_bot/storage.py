@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .formatters import format_grade_changes, split_html
+from .journal_columns import ADDITIONAL_MARK_LABEL, label_with_rating
 from .models import GradeChange, GradeEntry
 
 
@@ -187,11 +188,16 @@ class Storage:
             ).fetchall()
             old_values = {str(row["entry_key"]): str(row["value"]) for row in old_rows}
 
+            seeded_additional_marks = self.get_setting("grade_additional_marks") == "1"
             changes: list[GradeChange] = []
             if initialized:
                 for entry in entries:
                     old_value = old_values.get(entry.key)
-                    if old_value is None or old_value != entry.value:
+                    if old_value is None and not seeded_additional_marks and entry.label.endswith(
+                        f" · {ADDITIONAL_MARK_LABEL}"
+                    ):
+                        continue
+                    if old_value != entry.value:
                         changes.append(GradeChange(entry=entry, old_value=old_value))
 
                 if entries:
@@ -206,6 +212,9 @@ class Storage:
                     [(chat_id, part) for part in split_html(format_grade_changes(changes))],
                 )
 
+            self._connection.execute(
+                "INSERT OR REPLACE INTO settings VALUES ('grade_additional_marks', '1')"
+            )
             self._connection.execute("DELETE FROM grade_snapshot")
             self._connection.executemany(
                 """
@@ -213,7 +222,7 @@ class Storage:
                 VALUES (?, ?, ?, ?, ?)
                 """,
                 [
-                    (entry.key, entry.subject, entry.label, entry.value, now)
+                    (entry.key, entry.subject, label_with_rating(entry.label, entry.rating_number), entry.value, now)
                     for entry in entries
                 ],
             )

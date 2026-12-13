@@ -16,11 +16,11 @@ from telegram.constants import ChatAction, ChatType, ParseMode
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
 from telegram.request import HTTPXRequest
 
+from .academic_calendar import AcademicCalendar, AcademicCalendarMixin, Mode, day_notice
 from .config import Config, ConfigError, PROJECT_DIR
 from .formatters import (
     format_date,
     format_day_schedule,
-    format_exams,
     format_grades,
     format_week_schedule,
     h,
@@ -28,8 +28,11 @@ from .formatters import (
 )
 from .grade_mini_app import GradeMiniApp
 from .grade_views import GradeViewsMixin
+from .journal_access import JournalAccess
 from .help_message import help_content, help_keyboard
 from .semester import SemesterMixin
+from .exam_message import exam_content
+from .student_grade_monitor import StudentGradeMonitor
 from .student_features import StudentFeaturesMixin
 from .models import GradeChange, GradeEntry
 from .platonus import PlatonusClient, PlatonusError
@@ -39,9 +42,11 @@ from .storage import Storage, utc_now_text
 LOGGER = logging.getLogger(__name__)
 
 
-class BotRuntime(GradeViewsMixin, SemesterMixin, StudentFeaturesMixin):
+class BotRuntime(AcademicCalendarMixin, GradeViewsMixin, SemesterMixin, StudentFeaturesMixin):
     def __init__(self, config: Config) -> None:
         self.config = config
+        calendar_path = os.getenv("ACADEMIC_CALENDAR_PATH")
+        self.academic_calendar = AcademicCalendar.load(calendar_path) if calendar_path else None
         self.storage = Storage(config.database_path)
         if config.owner_chat_id is not None:
             self.storage.set_setting("owner_chat_id", str(config.owner_chat_id))
@@ -57,14 +62,29 @@ class BotRuntime(GradeViewsMixin, SemesterMixin, StudentFeaturesMixin):
         )
         self._grade_mini_app = GradeMiniApp(
             os.getenv("GRADE_MINI_APP_URL", ""), config.telegram_bot_token, self.owner_chat_id,
+            shared_url=os.getenv("GRADE_SHARED_MINI_APP_URL", ""),
         )
         self._grade_lock = asyncio.Lock()
         self._grade_delivery_lock = asyncio.Lock()
+        self._student_monitor = None
         self._exam_lock = asyncio.Lock()
         self._schedule_lock = asyncio.Lock()
 
     def owner_chat_id(self) -> int | None:
         return self.config.owner_chat_id or self.storage.get_owner_chat_id()
+
+    def _configure_journal_access(self):
+        key_path = os.getenv("STUDENT_ACCOUNTS_KEY_FILE")
+        owner = self.owner_chat_id()
+        if key_path and owner is not None and self._grade_mini_app.accounts is None:
+            self._grade_mini_app.accounts = JournalAccess.from_key_file(
+                key_path, self.config.database_path, owner, self._verify_student_login, self._student_journal,
+            )
+            accounts = self._grade_mini_app.accounts.storage
+            accounts.enroll_existing_monitors()
+            self._student_monitor = StudentGradeMonitor(
+                accounts, self._load_student_grades, self._send, minutes=self.config.grade_check_minutes,
+            )
 
     async def post_init(self, application: Application) -> None:
         await application.bot.set_my_commands(
@@ -109,13 +129,20 @@ class BotRuntime(GradeViewsMixin, SemesterMixin, StudentFeaturesMixin):
             first=20,
             name="grade_monitor",
         )
+        queue.run_repeating(
+            self.scheduled_student_grades, interval=300, first=100, name="student_grade_monitor",
+            job_kwargs={"max_instances": 1, "coalesce": True},
+        )
         queue.run_repeating(self.scheduled_lessons, interval=15, first=1,
                             name="lesson_reminders", job_kwargs={"max_instances":1, "coalesce":True})
         queue.run_repeating(self.refresh_semester, interval=timedelta(hours=6), first=5,
                             name="semester_backup")
         queue.run_repeating(self.scheduled_exams, interval=60, first=10,
                             name="exam_reminders")
+        self._configure_journal_access()
+        self._grade_mini_app.set_owner_provider(self._owner_journal)
         self._grade_mini_app.start()
+        await self._grade_mini_app.install_menu(application.bot)
         LOGGER.info("Бот запущен, часовой пояс: %s", self.config.timezone_name)
 
     async def post_shutdown(self, application: Application) -> None:
@@ -168,7 +195,12 @@ class BotRuntime(GradeViewsMixin, SemesterMixin, StudentFeaturesMixin):
 
         owner = self.owner_chat_id()
         if owner is not None and owner != chat.id:
-            await self._reply(update, "Этот бот уже привязан к владельцу.")
+            access = self._grade_mini_app.accounts
+            if access is not None and access.allowed(chat.id):
+                await self._grade_mini_app.install_menu(context.bot, chat.id)
+                await self._reply(update, "Открой «Журнал» рядом с полем ввода, чтобы привязать Platonus.")
+            else:
+                await self._reply(update, "Этот бот уже привязан к владельцу.")
             return
 
         if owner is None and not self.config.bind_code:
@@ -188,6 +220,8 @@ class BotRuntime(GradeViewsMixin, SemesterMixin, StudentFeaturesMixin):
             await self._reply(update, "Этот бот уже привязан к другому чату.")
             return
 
+        self._configure_journal_access()
+        await self._grade_mini_app.install_menu(context.bot)
         await self._reply(
             update,
             "✅ <b>Бот привязан</b>\n\n"
@@ -210,6 +244,8 @@ class BotRuntime(GradeViewsMixin, SemesterMixin, StudentFeaturesMixin):
             mini_app=self._grade_mini_app.server is not None,
             extra_materials=True,
             exam_changes=True,
+            calendar=self.academic_calendar is not None,
+            shared_accounts=self._grade_mini_app.accounts is not None,
         )
         keyboard = help_keyboard()
         try:
@@ -242,6 +278,16 @@ class BotRuntime(GradeViewsMixin, SemesterMixin, StudentFeaturesMixin):
     ) -> None:
         if not await self._require_owner(update):
             return
+        mode = self.academic_mode(target)
+        if mode in (Mode.EXAMS, Mode.ATTESTATION):
+            await self._exam_command(update, context, target=target)
+            return
+
+        notice = day_notice(mode)
+        if notice:
+            date_label = h(format_date(target, with_weekday=False))
+            await self._reply(update, f"<b>{label} · {date_label}</b>\n\n{notice}")
+            return
         await self._typing(update, context)
         try:
             async with self._schedule_lock:
@@ -254,34 +300,62 @@ class BotRuntime(GradeViewsMixin, SemesterMixin, StudentFeaturesMixin):
             await self._reply(update, f"⚠️ {h(exc)}")
 
     async def today(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        now = datetime.now(self.config.timezone).date()
+        now = self._now().date()
         await self._day_command(update, context, now, "Сегодня")
 
     async def tomorrow(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        target = datetime.now(self.config.timezone).date() + timedelta(days=1)
+        target = self._now().date() + timedelta(days=1)
         await self._day_command(update, context, target, "Завтра")
 
     async def week(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._require_owner(update):
             return
-        await self._typing(update, context)
-        target = datetime.now(self.config.timezone).date()
-        try:
-            async with self._schedule_lock:
-                schedule = await self._week_with_backup(target)
-                message = self._with_schedule_source(format_week_schedule(schedule), schedule.backup_at, week=True)
-            await self._reply(update, message)
-        except PlatonusError as exc:
-            self.storage.set_setting("last_schedule_error", str(exc))
-            await self._reply(update, f"⚠️ {h(exc)}")
+        target = self._now().date()
+        monday = target - timedelta(days=target.weekday())
+        study_days, exam_days = [], []
+        for weekday in range(1, 8):
+            day = monday + timedelta(days=weekday - 1)
+            mode = self.academic_mode(day)
+            if mode in (None, Mode.STUDY):
+                study_days.append(weekday)
+            elif mode in (Mode.EXAMS, Mode.ATTESTATION):
+                exam_days.append(day)
+        if not study_days and not exam_days:
+            await self._reply(update, day_notice(self.academic_mode(target)))
+            return
+        if study_days:
+            await self._typing(update, context)
+            try:
+                async with self._schedule_lock:
+                    schedule = await self._week_with_backup(target)
+                text = format_week_schedule(schedule, weekdays=study_days)
+                await self._reply(update, self._with_schedule_source(text, schedule.backup_at, week=True))
+            except PlatonusError as exc:
+                self.storage.set_setting("last_schedule_error", str(exc))
+                await self._reply(update, f"⚠️ {h(exc)}")
+        if exam_days:
+            await self._exam_command(update, context, exam_days=tuple(exam_days))
 
     async def exams(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._require_owner(update):
             return
+        await self._exam_command(update, context)
+
+    async def _exam_command(self, update, context, *, target=None, exam_days=(), nearest=False):
         await self._typing(update, context)
         try:
-            exams, backup_at = await self._exams_with_backup(with_source=True)
-            await self._reply(update, self._with_schedule_source(format_exams(exams), backup_at))
+            exams, backup_at = await self._exams_with_backup(with_source=True, reuse_recent=True)
+            now = self._now()
+            source = self._local_time(backup_at) if backup_at else backup_at
+            rich, plain = exam_content(exams, now, source, target=target, exam_days=exam_days, nearest=nearest)
+            try:
+                await context.bot.do_api_request("sendRichMessage", api_kwargs={
+                    "chat_id": update.effective_chat.id,
+                    "rich_message": {"html": rich},
+                })
+            except TelegramError as exc:
+                LOGGER.warning("Rich-расписание экзаменов недоступно: %s", type(exc).__name__)
+                await self._reply(update, plain)
         except PlatonusError as exc:
             await self._reply(update, f"⚠️ {h(exc)}")
 
@@ -383,6 +457,10 @@ class BotRuntime(GradeViewsMixin, SemesterMixin, StudentFeaturesMixin):
         job_data = context.job.data if context.job else {}
         tomorrow = isinstance(job_data, dict) and job_data.get("target") == "tomorrow"
         target = now + timedelta(days=1) if tomorrow else now
+        if self.academic_mode(now) not in (None, Mode.STUDY):
+            return
+        if self.academic_mode(target) not in (None, Mode.STUDY):
+            return
         label = "Завтра" if tomorrow else "Сегодня"
         if target.weekday() == 6:
             return
@@ -402,7 +480,14 @@ class BotRuntime(GradeViewsMixin, SemesterMixin, StudentFeaturesMixin):
             await self._send(context.bot, owner, text)
             self.storage.mark_grade_notification_sent(notification_id)
 
+    async def scheduled_student_grades(self, context):
+        if self._student_monitor is None or self.academic_mode() in (Mode.BREAK, Mode.UNKNOWN):
+            return
+        await self._student_monitor.tick(context.bot)
+
     async def scheduled_grade_check(self, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if self.academic_mode() in (Mode.BREAK, Mode.UNKNOWN):
+            return
         owner = self.owner_chat_id()
         if owner is None:
             return

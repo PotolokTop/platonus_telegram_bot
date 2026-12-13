@@ -6,6 +6,7 @@ from collections import defaultdict
 from datetime import date, timedelta
 from urllib.parse import urlparse
 
+from .journal_columns import dated_grade_caption, label_with_rating
 from .models import DaySchedule, Exam, GradeChange, GradeEntry, Lesson, WeekSchedule
 
 
@@ -96,7 +97,7 @@ def format_day_schedule(schedule: DaySchedule, *, title: str | None = None) -> s
     return "\n".join(lines)
 
 
-def format_week_schedule(schedule: WeekSchedule) -> str:
+def format_week_schedule(schedule: WeekSchedule, *, weekdays=range(1, 8)) -> str:
     sunday = schedule.monday + timedelta(days=6)
     sections = [
         (
@@ -105,7 +106,7 @@ def format_week_schedule(schedule: WeekSchedule) -> str:
             f"{h(format_date(sunday, with_weekday=False))}"
         )
     ]
-    for weekday in range(1, 8):
+    for weekday in weekdays:
         day = schedule.monday + timedelta(days=weekday - 1)
         lessons = schedule.days.get(weekday, ())
         day_heading = f"<b>{h(format_date(day).capitalize())}</b>"
@@ -157,18 +158,17 @@ def format_grades(entries: list[GradeEntry]) -> str:
 
 
 def format_grade_changes(changes: list[GradeChange]) -> str:
-    blocks = ["🔔 <b>В Platonus появились изменения в оценках</b>"]
+    blocks = ["<b>Изменения в журнале</b>"]
     for change in changes:
         entry = change.entry
         if change.removed:
-            value = f"оценка удалена (было <b>{h(change.old_value)}</b>)"
+            value = f"Удалена оценка <b>{h(change.old_value)}</b>"
         elif change.old_value is None:
-            value = f"новая оценка: <b>{h(entry.value)}</b>"
+            value = f"Новая оценка <b>{h(entry.value)}</b>"
         else:
             value = f"{h(change.old_value)} → <b>{h(entry.value)}</b>"
-        blocks.append(
-            f"<b>{h(entry.subject)}</b>\n{h(entry.label)}: {value}"
-        )
+        label = dated_grade_caption(label_with_rating(entry.label, entry.rating_number))
+        blocks.append(f"<b>{h(entry.subject)}</b>\n{h(label)}\n{value}")
     return "\n\n".join(blocks)
 
 

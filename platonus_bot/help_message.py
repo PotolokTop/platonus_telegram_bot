@@ -1,4 +1,4 @@
-"""User-facing command guide shared by Rich Messages and the text fallback."""
+"""Command guide shared by Rich Messages and the text fallback."""
 
 from .formatters import h
 from .ui import button, keyboard
@@ -6,48 +6,40 @@ from .ui import button, keyboard
 
 def help_keyboard():
     return keyboard([
-        [button("Оценки", "nav:grades"), button("Сегодня", "nav:today")],
-        [button("Материалы", "u:home:0"), button("Настройки", "nav:settings")],
+        [button("Меню", "nav:menu"), button("Экзамены", "nav:exams")],
+        [button("Оценки", "nav:grades"), button("Материалы", "u:home:0")],
     ])
 
 
-def help_content(*, mini_app, extra_materials, exam_changes):
-    intro = "Начни с /menu или выбери нужный раздел ниже."
+def help_content(*, mini_app, extra_materials, exam_changes, calendar=False, shared_accounts=False):
     grades = [
-        "/grades — выбери студента и предмет. В сводке видны РК1, РК2, экзамен и итог. "
-        "В карточке предмета — диаграммы и история оценок по датам.",
-        "/check — проверить изменения оценок основного аккаунта сейчас.",
+        "/grades открывает РК1, РК2, экзамен и итог. Выбери предмет для истории по датам.",
+        "/check проверяет изменения оценок сейчас.",
     ]
     if mini_app:
-        grades.insert(1,
-            "Кнопка «Открыть оценки» открывает Mini App внутри Telegram. В ней кольца заполняются "
-            "один раз при открытии предмета. Если ссылка устарела, открой /grades заново.")
-    exams = [
-        "/exams — даты, время и аудитории. Бот напомнит за 24 часа по часовому поясу из /status.",
-    ]
-    if exam_changes:
-        exams.append("Бот также сообщает о переносе, смене аудитории и отмене будущего экзамена.")
+        grades.insert(0, "Кнопка «Журнал» рядом с полем ввода открывает оценки в Mini App.")
+    if shared_accounts:
+        grades.append("В журнале можно управлять приглашениями и разрешениями на просмотр.")
 
-    material_kind = "полный УМКД и отдельные разделы" if extra_materials else "полный PDF УМКД"
+    exams = ["/exams показывает ближайший экзамен и остальное расписание. Напомню за сутки."]
+    if exam_changes:
+        exams.append("О переносе, смене аудитории и отмене сообщу отдельно.")
+
+    schedule = ["В /menu есть кнопки «Сегодня», «Завтра», «Следующая пара» и «Неделя»."]
+    if calendar:
+        schedule.append("В сессию дневные кнопки показывают экзамены. В каникулы напоминания о парах выключены.")
+    schedule.append("/export скачивает календарь недели, /export next даёт следующую неделю.")
+
+    material_kind = "УМКД и файлы по предмету" if extra_materials else "УМКД по предмету"
     sections = [
         ("Оценки", grades),
-        ("Сессия", exams),
-        ("Занятия", [
-            "/today, /tomorrow, /week — расписание. /next — ближайшая пара.",
-            "Напоминания о парах приходят за 15, 10 и 5 минут. При сбое Platonus бот может показать сохранённое расписание.",
-            "/export — календарь текущей недели. /export next — календарь следующей недели.",
-        ]),
-        ("Учебные материалы", [
-            f"/umkd — выбери предмет, чтобы скачать {material_kind}.",
-            f"/umkdall — {material_kind} по всем предметам в ZIP.",
-        ]),
-        ("Настройки и состояние", [
-            "/settings — переключатели напоминаний о парах и уведомлений об изменениях расписания.",
-            "/status — часовой пояс, время проверок и ошибки обмена с Platonus.",
-        ]),
+        ("Экзамены", exams),
+        ("Расписание", schedule),
+        ("Материалы", [f"/umkd открывает {material_kind}. /umkdall скачивает архив."]),
+        ("Настройки", ["/settings управляет напоминаниями. /status показывает состояние проверок."]),
     ]
-    rich = ["<h2>Как пользоваться ботом</h2>", f"<p>{h(intro)}</p>"]
-    plain = ["<b>Как пользоваться ботом</b>", h(intro)]
+    rich = ["<h2>Справка</h2>"]
+    plain = ["<b>Справка</b>"]
     for title, lines in sections:
         paragraphs = "".join(f"<p>{h(line)}</p>" for line in lines)
         rich.append(f"<details><summary>{h(title)}</summary>{paragraphs}</details>")

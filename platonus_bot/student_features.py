@@ -9,7 +9,9 @@ import math
 from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
 
-from .formatters import format_day_schedule, h
+from .navigation_menu import main_menu, schedule_menu
+from .academic_calendar import Mode, day_notice
+from .formatters import format_date, format_day_schedule, h
 from .materials import MaterialsMixin
 from .models import DaySchedule, Lesson
 from .platonus import PlatonusError
@@ -134,6 +136,8 @@ class StudentFeaturesMixin(MaterialsMixin):
             return schedule
 
     async def scheduled_lessons(self, context):
+        if self.academic_mode() not in (None, Mode.STUDY):
+            return
         owner = self.owner_chat_id()
         if owner is None or self._now().weekday() == 6:
             return
@@ -180,13 +184,23 @@ class StudentFeaturesMixin(MaterialsMixin):
     async def next_lesson(self, update, context):
         if not await self._require_owner(update):
             return
-        await self._typing(update,context)
         now = self._now()
+        typing = False
         try:
             for offset in range(8):
                 day = now.date() + timedelta(days=offset)
+                mode = self.academic_mode(day)
+                if mode in (Mode.EXAMS, Mode.ATTESTATION):
+                    return await self._exam_command(update, context, nearest=True)
+                notice = day_notice(mode)
+                if notice:
+                    title = h(format_date(day, with_weekday=False))
+                    return await self._reply(update, f"<b>{title}</b>\n\n{notice}")
                 if day.weekday() == 6:
                     continue
+                if not typing:
+                    await self._typing(update, context)
+                    typing = True
                 schedule = await self._feature_day(day)
                 upcoming = [(lesson_start(day,x,self.config.timezone),x) for x in schedule.lessons]
                 upcoming = [(start,x) for start,x in upcoming if start and start > now]
@@ -242,14 +256,18 @@ class StudentFeaturesMixin(MaterialsMixin):
         except PlatonusError as exc:
             await self._reply(update,'⚠️ ' + h(exc))
 
-    async def menu(self,update,context):
-        if await self._require_owner(update):
-            await self._reply(update,'🎒 <b>Учебный помощник</b>',keyboard([
-                [button('Сегодня','nav:today'),button('Завтра','nav:tomorrow')],
-                [button('Ближайшая пара','nav:next'),button('Неделя','nav:week')],
-                [button('📚 Учебные материалы','u:home:0'),button('Все PDF в ZIP','nav:umkdall')],
-                [button('Оценки','nav:grades'),button('Календарь','nav:export')],
-                [button('Настройки','nav:settings')]]))
+    async def menu(self, update, context):
+        if not await self._require_owner(update):
+            return
+        journal = self._grade_mini_app
+        title, markup = main_menu(self.academic_mode(), journal.url if journal.server else "")
+        await self._reply(update, title, reply_markup=markup)
+
+    async def schedule_menu(self, update, context):
+        if not await self._require_owner(update):
+            return
+        title, markup = schedule_menu()
+        await self._reply(update, title, reply_markup=markup)
 
     async def callback(self,update,context):
         if not await self._require_owner(update):
@@ -273,7 +291,8 @@ class StudentFeaturesMixin(MaterialsMixin):
             if parts[0]=='nav' and len(parts)==2:
                 handlers = {'menu':self.menu,'today':self.today,'tomorrow':self.tomorrow,
                             'week':self.week,'grades':self.grades,'next':self.next_lesson,
-                            'export':self.export_calendar,'settings':self.settings,'umkdall':self.umkd_all}
+                            'export':self.export_calendar,'settings':self.settings,'umkdall':self.umkd_all,
+                            'schedule':self.schedule_menu,'exams':self.exams}
                 if parts[1] in handlers:
                     return await handlers[parts[1]](update,context)
             raise ValueError('Unknown callback')

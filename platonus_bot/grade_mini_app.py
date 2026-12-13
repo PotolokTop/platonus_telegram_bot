@@ -1,5 +1,6 @@
 """Private, short-lived grade snapshots for the Telegram Mini App."""
 
+import asyncio
 from dataclasses import dataclass
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -8,11 +9,14 @@ import json
 import logging
 from pathlib import Path
 import secrets
-from threading import Lock, Thread
+from threading import BoundedSemaphore, Lock, Thread
 import time
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
-from telegram import InlineKeyboardButton, WebAppInfo
+from telegram import InlineKeyboardButton, MenuButtonWebApp, WebAppInfo
+from telegram.error import TelegramError
+
+from .platonus import PlatonusError
 
 from .grade_charts import score_value, subject_title
 
@@ -77,19 +81,77 @@ class Snapshot:
     body: bytes
 
 
+def _mini_app_url(url: str, setting: str) -> str:
+    if not url:
+        return ""
+    url = url.rstrip("/") + "/"
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.query or parsed.fragment or parsed.username:
+        raise ValueError(f"{setting} должен быть адресом HTTPS без параметров.")
+    return url
+
+
 class GradeMiniApp:
-    def __init__(self, url, bot_token, owner_id):
-        self.url = url.rstrip("/") + "/" if url else ""
-        if self.url:
-            parsed = urlsplit(self.url)
-            if parsed.scheme != "https" or not parsed.hostname or parsed.query or parsed.fragment or parsed.username:
-                raise ValueError("GRADE_MINI_APP_URL должен быть адресом HTTPS без параметров.")
+    def __init__(self, url, bot_token, owner_id, *, shared_url=""):
+        self.url = _mini_app_url(url, "GRADE_MINI_APP_URL")
+        self.shared_url = _mini_app_url(shared_url, "GRADE_SHARED_MINI_APP_URL")
+        if self.shared_url and (not self.url or urlsplit(self.shared_url).path != urlsplit(self.url).path):
+            raise ValueError("Путь публичного журнала должен совпадать с путём обычной Mini App.")
         self.bot_token = bot_token
         self.owner_id = owner_id
         self.snapshots = {}
         self.lock = Lock()
         self.server = None
         self.thread = None
+        self._owner_provider = None
+        self._owner_loop = None
+        self._owner_cache = None
+        self._owner_lock = Lock()
+        self.accounts = None
+        self._account_slots = BoundedSemaphore(4)
+
+    def set_owner_provider(self, provider):
+        self._owner_provider = provider
+        self._owner_loop = asyncio.get_running_loop()
+
+    async def install_menu(self, bot, student_id=None):
+        owner = self.owner_id() if student_id is None else student_id
+        if self.server is None or self._owner_provider is None or owner is None:
+            return
+        url = self.shared_url if student_id is not None and self.shared_url else self.url
+        try:
+            await bot.set_chat_menu_button(
+                chat_id=owner,
+                menu_button=MenuButtonWebApp("Журнал", WebAppInfo(url)),
+            )
+        except TelegramError as exc:
+            LOGGER.warning("Кнопка журнала недоступна: %s", type(exc).__name__)
+
+    def _owner_snapshot(self, user):
+        cache = self._owner_cache
+        if cache and cache.user_id == user and cache.expires > time.time():
+            return 200, cache.body
+        if self._owner_provider is None or self._owner_loop is None:
+            return 404, b"{}"
+        if not self._owner_lock.acquire(blocking=False):
+            return 503, b"{}"
+        try:
+            future = asyncio.run_coroutine_threadsafe(self._owner_provider(), self._owner_loop)
+            try:
+                data = future.result(timeout=25)
+            except TimeoutError:
+                future.cancel()
+                return 503, b"{}"
+            except Exception as exc:
+                LOGGER.warning("Не удалось открыть журнал: %s", type(exc).__name__)
+                return 502, b"{}"
+            if user != self.owner_id():
+                return 403, b"{}"
+            body = json.dumps(data, ensure_ascii=False).encode()
+            self._owner_cache = Snapshot(user, time.time() + 300, body)
+            return 200, body
+        finally:
+            self._owner_lock.release()
 
     def button(self, owner, data):
         if self.server is None or owner is None or owner != self.owner_id():
@@ -103,6 +165,31 @@ class GradeMiniApp:
                 del self.snapshots[next(iter(self.snapshots))]
             self.snapshots[key] = Snapshot(owner, now + TTL, body)
         return InlineKeyboardButton("Открыть оценки", web_app=WebAppInfo(self.url + "?" + urlencode({"view": key})))
+
+    def _account_response(self, user, request):
+        if self.accounts is None or self._owner_loop is None:
+            return 404, b"{}"
+        if not self._account_slots.acquire(blocking=False):
+            return 503, b"{}"
+        try:
+            future = asyncio.run_coroutine_threadsafe(self.accounts.request(user, request), self._owner_loop)
+            try:
+                data = future.result(timeout=35)
+                return 200, json.dumps(data, ensure_ascii=False).encode()
+            except TimeoutError:
+                future.cancel()
+                return 503, b"{}"
+            except PermissionError:
+                return 403, b"{}"
+            except ValueError as exc:
+                return 400, json.dumps({"error": str(exc)}, ensure_ascii=False).encode()
+            except PlatonusError:
+                return 502, b"{}"
+            except Exception as exc:
+                LOGGER.warning("Не удалось обработать запрос журнала: %s", type(exc).__name__)
+                return 503, b"{}"
+        finally:
+            self._account_slots.release()
 
     def start(self, port=8766):
         if not self.url or self.server is not None:
@@ -152,7 +239,8 @@ class GradeMiniApp:
                 self.respond(200, (ASSETS / name).read_bytes(), kind)
 
             def do_POST(self):
-                if self.route() != "/api/snapshot":
+                route = self.route()
+                if route not in ("/api/snapshot", "/api/accounts"):
                     self.respond(404, b"{}")
                     return
                 try:
@@ -160,16 +248,27 @@ class GradeMiniApp:
                     if not 0 < size <= 12000 or self.headers.get_content_type() != "application/json":
                         raise ValueError
                     request = json.loads(self.rfile.read(size))
-                    init_data, key = request["initData"], request["view"]
-                    if not isinstance(init_data, str) or not isinstance(key, str):
+                    init_data, key = request["initData"], request.get("view")
+                    if not isinstance(init_data, str) or (key is not None and not isinstance(key, str)):
                         raise ValueError
-                except (KeyError, TypeError, ValueError, TimeoutError):
+                except (AttributeError, KeyError, TypeError, ValueError, TimeoutError):
                     self.respond(400, b"{}")
                     return
                 now = time.time()
                 user = telegram_user_id(init_data, view.bot_token, now)
-                if user is None or user != view.owner_id():
+                if user is None:
                     self.respond(403, b"{}")
+                    return
+                if route == "/api/accounts":
+                    status, body = view._account_response(user, request)
+                    self.respond(status, body)
+                    return
+                if user != view.owner_id():
+                    self.respond(403, b"{}")
+                    return
+                if key is None:
+                    status, body = view._owner_snapshot(user)
+                    self.respond(status, body)
                     return
                 with view.lock:
                     entry = view.snapshots.get(key)
