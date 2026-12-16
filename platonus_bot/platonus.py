@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from dataclasses import dataclass
 from html import unescape
 import json
 import re
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 import httpx
 
+from .journal_columns import ADDITIONAL_MARK_LABEL
 from .models import DaySchedule, Exam, GradeEntry, Lesson, WeekSchedule
 
 
@@ -556,13 +559,20 @@ def find_subjects(payload: Any) -> list[tuple[str, str]]:
     return sorted(subjects.items(), key=lambda item: item[1].casefold())
 
 
-def extract_dated_marks(payload: Any, subject: str, identity: str) -> list[GradeEntry]:
+def extract_dated_marks(
+    payload: Any, subject: str, identity: str, *, require_complete: bool = False
+) -> list[GradeEntry]:
     groups = _unwrap(payload)
     if not isinstance(groups, list):
         return []
+    def malformed():
+        if require_complete:
+            raise PlatonusAPIError("Platonus вернул неполную структуру журнала")
+
     entries = []
     for group in groups:
         if not isinstance(group, Mapping) or not isinstance(group.get("Marks"), Mapping):
+            malformed()
             continue
         description = _as_text(group.get("Name"))
         tutor = _as_text(group.get("TutorFullName"))
@@ -570,22 +580,27 @@ def extract_dated_marks(payload: Any, subject: str, identity: str) -> list[Grade
             description = f"{description} ({tutor})" if description else tutor
         for month in group["Marks"].values():
             if not isinstance(month, Mapping) or not isinstance(month.get("Marks"), Mapping):
+                malformed()
                 continue
             for cells in month["Marks"].values():
                 if not isinstance(cells, list):
+                    malformed()
                     continue
                 for index, cell in enumerate(cells):
                     if not isinstance(cell, Mapping):
+                        malformed()
                         continue
                     kind = _as_int(cell.get("MarkType"), 0)
-                    if kind not in (1, 17) and kind < 100:
+                    if kind not in (1, 2, 17) and kind < 100:
                         continue
                     stamp = cell.get("MarkDate")
                     if not isinstance(stamp, Mapping):
+                        malformed()
                         continue
                     try:
                         day = date(int(stamp["Year"]), int(stamp["Month"]), int(stamp["Day"]))
                     except (KeyError, ValueError, TypeError):
+                        malformed()
                         continue
                     value = cell.get("Mark")
                     if kind >= 100 or value == -1 or cell.get("AddMarkTypeID"):
@@ -594,6 +609,8 @@ def extract_dated_marks(payload: Any, subject: str, identity: str) -> list[Grade
                     if not value:
                         continue
                     label = f"{day:%d.%m.%Y} · {description}" if description else f"{day:%d.%m.%Y}"
+                    if kind == 2:
+                        label += f" · {ADDITIONAL_MARK_LABEL}"
                     key = f"{identity}|{group.get('Id')}|{day}|{kind}|{cell.get('Ordinal')}|{index}"
                     entries.append(GradeEntry(
                         key=hashlib.sha1(key.encode()).hexdigest(),
@@ -602,6 +619,11 @@ def extract_dated_marks(payload: Any, subject: str, identity: str) -> list[Grade
                         lesson_group=description,
                     ))
     return entries
+
+
+@dataclass(slots=True)
+class _RequestPause:
+    until: float = 0.0
 
 
 class PlatonusClient:
@@ -630,6 +652,7 @@ class PlatonusClient:
         self.last_exam_period: tuple[str, str] | None = None
         self.last_academic_period: tuple[str, str] | None = None
         self._login_lock = asyncio.Lock()
+        self._request_pause = _RequestPause()
         self._client = httpx.AsyncClient(
             base_url=self.base_url,
             timeout=httpx.Timeout(timeout_seconds),
@@ -646,8 +669,33 @@ class PlatonusClient:
     async def close(self) -> None:
         await self._client.aclose()
 
+    def share_request_pause(self, other: PlatonusClient) -> None:
+        self._request_pause = other._request_pause
+
+    def _check_request_pause(self) -> None:
+        if asyncio.get_running_loop().time() < self._request_pause.until:
+            raise PlatonusAPIError("Platonus ограничил запросы. Проверка временно отложена.")
+
+    def _check_rate_limit(self, response: httpx.Response) -> None:
+        if response.status_code != 429:
+            return
+        retry_after = response.headers.get("Retry-After", "")
+        try:
+            if retry_after.isdecimal():
+                delay = int(retry_after)
+            else:
+                delay = (parsedate_to_datetime(retry_after).astimezone(timezone.utc) -
+                         datetime.now(timezone.utc)).total_seconds()
+        except (ValueError, TypeError, OverflowError):
+            delay = 1800
+        self._request_pause.until = max(
+            self._request_pause.until, asyncio.get_running_loop().time() + max(60, delay),
+        )
+        self._check_request_pause()
+
     async def login(self, *, force: bool = False) -> None:
         async with self._login_lock:
+            self._check_request_pause()
             if self._token and not force:
                 return
             try:
@@ -667,6 +715,7 @@ class PlatonusClient:
                     "Platonus недоступен: ошибка соединения при входе"
                 ) from exc
 
+            self._check_rate_limit(response)
             if response.status_code >= 400:
                 raise PlatonusAuthenticationError(
                     f"Platonus отклонил вход (HTTP {response.status_code})"
@@ -709,6 +758,7 @@ class PlatonusClient:
         **kwargs: Any,
     ) -> Any:
         await self.login()
+        self._check_request_pause()
         headers = dict(kwargs.pop("headers", {}))
         headers.update(self._auth_headers())
         try:
@@ -716,6 +766,7 @@ class PlatonusClient:
         except httpx.HTTPError as exc:
             raise PlatonusAPIError(f"Ошибка соединения с Platonus для {path}") from exc
 
+        self._check_rate_limit(response)
         if response.status_code == 401 and retry_auth:
             self._token = ""
             self._sid = ""
@@ -949,7 +1000,6 @@ class PlatonusClient:
                 student_id = _as_text(viewer.get("studentID"))
             except PlatonusError:
                 student_id = ""
-            semaphore = asyncio.Semaphore(4)
             if not student_id.isdecimal():
                 self.grade_history_complete = False
 
@@ -960,28 +1010,33 @@ class PlatonusClient:
                 if not all((subject_id.isdecimal(), student_id.isdecimal(), query_id, subject)):
                     self.grade_history_complete = False
                     return []
-                async with semaphore:
-                    try:
-                        records = await self._request_json(
-                            "GET", f"/subject/{year}/{term}/{subject_id}/{student_id}",
-                            params={"queryID": query_id},
-                        )
-                    except PlatonusError:
-                        self.grade_history_complete = False
-                        return []
+                try:
+                    records = await self._request_json(
+                        "GET", f"/subject/{year}/{term}/{subject_id}/{student_id}",
+                        params={"queryID": query_id},
+                    )
+                except PlatonusError:
+                    self.grade_history_complete = False
+                    return []
                 if not isinstance(_unwrap(records), list):
                     self.grade_history_complete = False
                     return []
-                return extract_dated_marks(records, subject, f"{year}:{term}:{subject_id}:{query_id}")
+                try:
+                    return extract_dated_marks(
+                        records, subject, f"{year}:{term}:{subject_id}:{query_id}", require_complete=True,
+                    )
+                except PlatonusError:
+                    self.grade_history_complete = False
+                    return []
 
             if any(not isinstance(row, Mapping) for row in subjects):
                 self.grade_history_complete = False
             if student_id.isdecimal():
-                detailed = await asyncio.gather(*(
-                    load_records(row) for row in subjects if isinstance(row, Mapping)
-                ))
-                for part in detailed:
-                    entries.extend(part)
+                for row in subjects:
+                    if isinstance(row, Mapping):
+                        entries.extend(await load_records(row))
+                    if not self.grade_history_complete:
+                        break
 
         unique = {entry.key: entry for entry in entries}
         return sorted(

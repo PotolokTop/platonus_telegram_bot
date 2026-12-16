@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .formatters import format_grade_changes, split_html
+from .journal_columns import ADDITIONAL_MARK_LABEL, label_with_rating
 from .models import GradeChange, GradeEntry
 
 
@@ -54,6 +55,28 @@ class Storage:
                 );
                 """
             )
+
+            self._migrate_grade_outbox()
+
+    def _migrate_grade_outbox(self) -> None:
+        self._connection.execute("BEGIN IMMEDIATE")
+        columns = {row["name"] for row in self._connection.execute("PRAGMA table_info(grade_outbox)")}
+        if "chat_id" in columns:
+            return
+        self._connection.execute("ALTER TABLE grade_outbox RENAME TO grade_outbox_legacy")
+        self._connection.execute("""
+            CREATE TABLE grade_outbox (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                text TEXT NOT NULL
+            )
+        """)
+        # Legacy messages belong to the owner, who may be configured outside SQLite.
+        self._connection.execute("""
+            INSERT INTO grade_outbox(id, chat_id, text)
+            SELECT id, 0, text FROM grade_outbox_legacy
+        """)
+        self._connection.execute("DROP TABLE grade_outbox_legacy")
 
     def close(self) -> None:
         with self._lock:
@@ -187,11 +210,16 @@ class Storage:
             ).fetchall()
             old_values = {str(row["entry_key"]): str(row["value"]) for row in old_rows}
 
+            seeded_additional_marks = self.get_setting("grade_additional_marks") == "1"
             changes: list[GradeChange] = []
             if initialized:
                 for entry in entries:
                     old_value = old_values.get(entry.key)
-                    if old_value is None or old_value != entry.value:
+                    if old_value is None and not seeded_additional_marks and entry.label.endswith(
+                        f" · {ADDITIONAL_MARK_LABEL}"
+                    ):
+                        continue
+                    if old_value != entry.value:
                         changes.append(GradeChange(entry=entry, old_value=old_value))
 
                 if entries:
@@ -206,6 +234,9 @@ class Storage:
                     [(chat_id, part) for part in split_html(format_grade_changes(changes))],
                 )
 
+            self._connection.execute(
+                "INSERT OR REPLACE INTO settings VALUES ('grade_additional_marks', '1')"
+            )
             self._connection.execute("DELETE FROM grade_snapshot")
             self._connection.executemany(
                 """
@@ -213,7 +244,7 @@ class Storage:
                 VALUES (?, ?, ?, ?, ?)
                 """,
                 [
-                    (entry.key, entry.subject, entry.label, entry.value, now)
+                    (entry.key, entry.subject, label_with_rating(entry.label, entry.rating_number), entry.value, now)
                     for entry in entries
                 ],
             )
@@ -225,10 +256,11 @@ class Storage:
             )
         return initialized, changes
 
-    def pending_grade_notifications(self, chat_id: int) -> list[tuple[int, str]]:
+    def pending_grade_notifications(self, chat_id: int, *, include_legacy: bool = False) -> list[tuple[int, str]]:
         with self._lock:
             return [tuple(row) for row in self._connection.execute(
-                "SELECT id, text FROM grade_outbox WHERE chat_id = ? ORDER BY id", (chat_id,)
+                "SELECT id, text FROM grade_outbox WHERE chat_id IN (?, ?) ORDER BY id",
+                (chat_id, 0 if include_legacy else chat_id),
             )]
 
     def mark_grade_notification_sent(self, notification_id: int) -> None:

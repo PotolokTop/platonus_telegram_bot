@@ -5,11 +5,28 @@ import hashlib
 import logging
 import re
 
+from .academic_calendar import Mode
 from .formatters import format_exams, h
 from .models import DaySchedule, Exam, Lesson, WeekSchedule
 from .platonus import PlatonusError, _parse_date
 
 LOGGER = logging.getLogger(__name__)
+
+
+def _recent_exam_copy(rows, stored_period, known_period, checked_at, last_error, now):
+    if rows is None or last_error or not checked_at:
+        return None
+    if stored_period and known_period and stored_period != ":".join(known_period):
+        return None
+    try:
+        checked = datetime.fromisoformat(checked_at)
+        if checked.tzinfo is None:
+            return None
+        if checked.astimezone(now.tzinfo).date() == now.date() and timedelta() <= now - checked < timedelta(seconds=45):
+            return [Exam(**row) for row in rows]
+    except (TypeError, ValueError):
+        pass
+    return None
 
 
 def _exam_start(exam, zone):
@@ -64,12 +81,20 @@ def _exam_changes(previous, current, now):
 class SemesterMixin:
     async def refresh_semester(self, context):
         today = self._now().date()
+        mode = self.academic_mode(today)
+        if mode not in (None, Mode.STUDY, Mode.PREPARATION):
+            return
+        next_start = self.pending_semester_start(today, mode)
+        if mode == Mode.PREPARATION and next_start is not None:
+            await self.announce_semester(context, next_start)
         try:
             initial = await self.platonus.schedule_initial()
             start = _parse_date(initial.get("startSemesterPeriod"))
             finish = _parse_date(initial.get("finishSemesterPeriod"))
             if not start or not finish or not 0 <= (finish - start).days <= 200:
                 raise PlatonusError("Некорректные границы семестра")
+            if next_start is not None and start != next_start:
+                return
             monday = start - timedelta(days=start.weekday())
             weeks = {}
             while monday <= finish:
@@ -82,12 +107,18 @@ class SemesterMixin:
                     "number": week.week_number, "days": asdict(week)["days"], "at": checked_at,
                 }
                 monday += timedelta(days=7)
+            if next_start is not None and not any(
+                any(week["days"].values()) for week in weeks.values()
+            ):
+                return
             self.storage.json_set("semester_schedule", {
                 "start": start.isoformat(), "finish": finish.isoformat(),
                 "updated": self._now().isoformat(), "weeks": weeks,
             })
             self.storage.delete_setting("semester_backup_error")
             LOGGER.info("Резервная копия расписания обновлена (%s недель)", len(weeks))
+            if next_start is not None:
+                await self.announce_semester(context, next_start, schedule_ready=True)
         except PlatonusError as exc:
             self.storage.set_setting("semester_backup_error", str(exc))
             LOGGER.warning("Копия расписания сохранена без обновления: %s", exc)
@@ -167,10 +198,19 @@ class SemesterMixin:
         self._save_live_day(day)
         return day
 
-    async def _exams_with_backup(self, *, with_source=False):
+    async def _exams_with_backup(self, *, with_source=False, reuse_recent=False):
         async with self._exam_lock:
             previous = self.storage.json_get("exam_schedule")
-            midnight = self._now().date()
+            now = self._now()
+            midnight = now.date()
+            if reuse_recent:
+                known_period = self.platonus.last_exam_period or self.platonus.last_academic_period
+                recent = _recent_exam_copy(
+                    previous, self.storage.get_setting("exam_schedule_period"), known_period,
+                    self.storage.get_setting("last_exam_check"), self.storage.get_setting("last_exam_error"), now,
+                )
+                if recent is not None:
+                    return (recent, None) if with_source else recent
             try:
                 exams = await self.platonus.get_exams()
             except PlatonusError as exc:
@@ -197,6 +237,8 @@ class SemesterMixin:
             return (exams, None) if with_source else exams
 
     async def scheduled_exams(self, context):
+        if self.academic_mode() not in (None, Mode.STUDY, Mode.EXAMS, Mode.ATTESTATION):
+            return
         owner = self.owner_chat_id()
         if owner is None:
             return

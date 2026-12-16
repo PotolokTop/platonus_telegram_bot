@@ -6,13 +6,17 @@ import io
 import json
 import logging
 import math
+import re
 from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
 
-from .formatters import format_day_schedule, h
+from .navigation_menu import main_menu, schedule_menu
+from .academic_calendar import Mode, day_notice, week_activity
+from .formatters import format_date, format_day_schedule, h
 from .materials import MaterialsMixin
-from .models import DaySchedule, Lesson
-from .platonus import PlatonusError
+from .models import DaySchedule, Lesson, WeekSchedule
+from .platonus import PlatonusError, _parse_date
+from .semester import _exam_start
 from .ui import button, keyboard
 
 LOGGER = logging.getLogger(__name__)
@@ -58,9 +62,9 @@ def schedule_fingerprint(schedule):
                       ensure_ascii=False, sort_keys=True)
 
 
-def calendar_bytes(schedule, zone):
+def calendar_bytes(schedule, zone, exams=()):
     def escape(text):
-        return str(text).replace('\\', '\\\\').replace('\n', '\\n').replace(';', '\\;').replace(',', '\\,')
+        return str(text).replace('\\', '\\\\').replace('\r\n', '\n').replace('\r', '\n').replace('\n', '\\n').replace(';', '\\;').replace(',', '\\,')
 
     lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Platonus Bot//Schedule//RU',
              'CALSCALE:GREGORIAN', 'METHOD:PUBLISH']
@@ -88,6 +92,27 @@ def calendar_bytes(schedule, zone):
                 lines += ['BEGIN:VALARM','ACTION:DISPLAY', 'DESCRIPTION:Скоро пара',
                           f'TRIGGER:-PT{minutes}M','END:VALARM']
             lines += ['END:VEVENT']
+    for exam in exams:
+        start = _exam_start(exam, zone)
+        if start is None:
+            continue
+        day = start.date()
+        identity = [exam.exam_id, exam.exam_type] if exam.exam_id else [exam.subject, exam.exam_type, exam.date, exam.time]
+        uid = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:32]
+        lines += ['BEGIN:VEVENT', f'UID:exam-{uid}@platonus-bot', f'DTSTAMP:{stamp}',
+                  'DTSTART:' + start.astimezone(timezone.utc).strftime('%Y%m%dT%H%M%SZ')]
+        finish = re.search(r'[–—-]\s*(\d{1,2}:\d{2})\s*$', exam.time)
+        if finish:
+            try:
+                end = datetime.combine(day, datetime.strptime(finish[1], '%H:%M').time(), tzinfo=zone)
+            except ValueError:
+                end = None
+            if end and end > start:
+                lines.append('DTEND:' + end.astimezone(timezone.utc).strftime('%Y%m%dT%H%M%SZ'))
+        lines += ['SUMMARY:' + escape(f'{exam.exam_type} · {exam.subject}'),
+                  'LOCATION:' + escape(exam.auditory),
+                  'BEGIN:VALARM', 'ACTION:DISPLAY', 'DESCRIPTION:Экзамен через сутки',
+                  'TRIGGER:-P1D', 'END:VALARM', 'END:VEVENT']
     lines += ['END:VCALENDAR']
     # RFC 5545 folding at <=75 bytes, preserving multibyte characters.
     folded = []
@@ -134,6 +159,8 @@ class StudentFeaturesMixin(MaterialsMixin):
             return schedule
 
     async def scheduled_lessons(self, context):
+        if self.academic_mode() not in (None, Mode.STUDY):
+            return
         owner = self.owner_chat_id()
         if owner is None or self._now().weekday() == 6:
             return
@@ -180,13 +207,23 @@ class StudentFeaturesMixin(MaterialsMixin):
     async def next_lesson(self, update, context):
         if not await self._require_owner(update):
             return
-        await self._typing(update,context)
         now = self._now()
+        typing = False
         try:
             for offset in range(8):
                 day = now.date() + timedelta(days=offset)
+                mode = self.academic_mode(day)
+                if mode in (Mode.EXAMS, Mode.ATTESTATION):
+                    return await self._exam_command(update, context, nearest=True)
+                notice = day_notice(mode)
+                if notice:
+                    title = h(format_date(day, with_weekday=False))
+                    return await self._reply(update, f"<b>{title}</b>\n\n{notice}")
                 if day.weekday() == 6:
                     continue
+                if not typing:
+                    await self._typing(update, context)
+                    typing = True
                 schedule = await self._feature_day(day)
                 upcoming = [(lesson_start(day,x,self.config.timezone),x) for x in schedule.lessons]
                 upcoming = [(start,x) for start,x in upcoming if start and start > now]
@@ -220,38 +257,58 @@ class StudentFeaturesMixin(MaterialsMixin):
     async def export_calendar(self, update, context):
         if not await self._require_owner(update):
             return
+        offset = 7 if context.args and context.args[0].lower() in {"next", "следующая"} else 0
+        target = self._now().date() + timedelta(days=offset)
+        monday, study_days, exam_days = week_activity(target, self.academic_mode)
+        if not study_days and not exam_days:
+            await self._reply(update, day_notice(self.academic_mode(target)))
+            return
         try:
-            offset = 7 if context.args and context.args[0].lower() in {'next','следующая'} else 0
-            day = self._now().date()+timedelta(days=offset)
-            async with self._schedule_lock:
-                schedule = await self._week_with_backup(day)
-            await context.bot.send_document(update.effective_chat.id,
-                document=io.BytesIO(calendar_bytes(schedule,self.config.timezone)),
-                filename=f'schedule_{schedule.monday}.ics',
-                caption='Расписание недели с напоминаниями 15/10/5 минут. Импортируй в календарь; это снимок, не подписка.')
+            schedule = WeekSchedule(monday, 0, {})
+            exams = []
+            if study_days:
+                async with self._schedule_lock:
+                    source = await self._week_with_backup(target)
+                schedule = WeekSchedule(monday, source.week_number, {
+                    weekday: source.days.get(weekday, ()) for weekday in study_days
+                })
+            if exam_days:
+                rows, _ = await self._exams_with_backup(with_source=True, reuse_recent=True)
+                exams = [exam for exam in rows if _parse_date(exam.date) in exam_days]
+            contents = calendar_bytes(schedule, self.config.timezone, exams)
+            if b"BEGIN:VEVENT" not in contents:
+                await self._reply(update, "На этой неделе нет событий с указанным временем для выгрузки.")
+                return
+            await context.bot.send_document(
+                update.effective_chat.id, document=io.BytesIO(contents),
+                filename=f"schedule_{monday}.ics",
+                caption="Снимок расписания недели. После изменений файл можно выгрузить заново.",
+            )
         except PlatonusError as exc:
-            await self._reply(update,'⚠️ ' + h(exc))
+            await self._reply(update, "⚠️ " + h(exc))
 
     async def umkd_all(self, update, context):
         if not await self._require_owner(update):
             return
         try:
-            records,note = await self._materials(force=True)
-            documents = [x for x in records if x['kind']=='complete']
-            missing = [x['subject'] for x in records if x['kind']!='complete']
-            warnings = ['Полный PDF не найден: '+x for x in missing]
+            records, _ = await self._materials(force=True)
+            documents, warnings = await self._material_documents(records, force=True)
             await self._umkd_zip(update,context,documents,warnings)
         except PlatonusError as exc:
             await self._reply(update,'⚠️ ' + h(exc))
 
-    async def menu(self,update,context):
-        if await self._require_owner(update):
-            await self._reply(update,'🎒 <b>Учебный помощник</b>',keyboard([
-                [button('Сегодня','nav:today'),button('Завтра','nav:tomorrow')],
-                [button('Ближайшая пара','nav:next'),button('Неделя','nav:week')],
-                [button('📚 УМКД PDF','u:home:0'),button('Все PDF в ZIP','nav:umkdall')],
-                [button('Оценки','nav:grades'),button('Календарь','nav:export')],
-                [button('Настройки','nav:settings')]]))
+    async def menu(self, update, context):
+        if not await self._require_owner(update):
+            return
+        journal = self._grade_mini_app
+        title, markup = main_menu(self.academic_mode(), journal.url if journal.server else "")
+        await self._reply(update, title, reply_markup=markup)
+
+    async def schedule_menu(self, update, context):
+        if not await self._require_owner(update):
+            return
+        title, markup = schedule_menu()
+        await self._reply(update, title, reply_markup=markup)
 
     async def callback(self,update,context):
         if not await self._require_owner(update):
@@ -275,7 +332,8 @@ class StudentFeaturesMixin(MaterialsMixin):
             if parts[0]=='nav' and len(parts)==2:
                 handlers = {'menu':self.menu,'today':self.today,'tomorrow':self.tomorrow,
                             'week':self.week,'grades':self.grades,'next':self.next_lesson,
-                            'export':self.export_calendar,'settings':self.settings,'umkdall':self.umkd_all}
+                            'export':self.export_calendar,'settings':self.settings,'umkdall':self.umkd_all,
+                            'schedule':self.schedule_menu,'exams':self.exams}
                 if parts[1] in handlers:
                     return await handlers[parts[1]](update,context)
             raise ValueError('Unknown callback')

@@ -26,6 +26,22 @@ class DevRegressionTests(IsolatedAsyncioTestCase):
         self.runtime._now = lambda: self.now
         self.context = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()), user_data={})
 
+    async def test_help_falls_back_to_text_and_keeps_shortcuts(self):
+        from telegram.error import BadRequest
+
+        runtime = self.runtime
+        update = SimpleNamespace(effective_chat=SimpleNamespace(id=123, type="private"))
+        self.context.bot.do_api_request = AsyncMock(side_effect=BadRequest("Rich not available"))
+        runtime._reply = AsyncMock()
+        await runtime.help(update, self.context)
+
+        request = self.context.bot.do_api_request.await_args.kwargs["api_kwargs"]
+        self.assertIn("<details><summary>Оценки</summary>", request["rich_message"]["html"])
+        self.assertNotIn("Mini App", request["rich_message"]["html"])
+        self.assertEqual(len(request["reply_markup"].inline_keyboard), 2)
+        self.assertIn("/grades", runtime._reply.await_args.args[1])
+        self.assertIs(request["reply_markup"], runtime._reply.await_args.kwargs["reply_markup"])
+
     async def test_exam_cancellation_replaces_copy(self):
         r = self.runtime
         tomorrow = str(self.now.date() + timedelta(days=1))
