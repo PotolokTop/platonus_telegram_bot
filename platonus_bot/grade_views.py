@@ -8,21 +8,29 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import TelegramError
 
 from .formatters import h
+from .grade_charts import build_grade_overview, send_grade_card, subject_title
+from .grade_mini_app import grade_data
 from .platonus import PlatonusClient, PlatonusError
 
 LOGGER = logging.getLogger(__name__)
 FIELDS = ("РК 1", "РК 2", "Экзамен", "Итоговая")
 
 
-def grade_summary(entries):
+def _grade_values(entries):
     values = {}
     for entry in entries:
         if entry.label in FIELDS:
             values.setdefault(entry.label, entry.value)
         elif entry.label == "Итого":
             values.setdefault("Итоговая", entry.value)
+    return values
+
+
+def grade_summary(entries):
+    values = _grade_values(entries)
     if "Итоговая" not in values:
         try:
             if Decimal(values.get("Экзамен", "").replace(",", ".")) == 0:
@@ -103,6 +111,51 @@ def format_grade_history(entries, period):
 
 
 class GradeViewsMixin:
+    async def _owner_journal(self):
+        async with self._grade_lock:
+            entries = await self.platonus.get_grades()
+            if not self.platonus.grade_history_complete:
+                raise PlatonusError("Журнал загрузился частично")
+        subjects = {}
+        for entry in entries:
+            subjects.setdefault(entry.subject, []).append(entry)
+        return grade_data("Мои оценки", subjects, _grade_values)
+
+    def _student_client(self, login, password):
+        cfg = self.config
+        client = PlatonusClient(
+            cfg.platonus_base_url, login, password, language_code=cfg.language_code,
+            language_id=cfg.language_id, timeout_seconds=cfg.request_timeout_seconds,
+            verify_tls=cfg.verify_tls, timezone=cfg.timezone,
+        )
+        client.share_request_pause(self.platonus)
+        return client
+
+    async def _verify_student_login(self, login, password):
+        client = self._student_client(login, password)
+        try:
+            await client.login()
+        finally:
+            await client.close()
+
+    async def _load_student_grades(self, account):
+        client = self._student_client(account.login, account.password)
+        try:
+            async with self._grade_lock:
+                entries = await client.get_grades()
+                if not client.grade_history_complete or not client.last_academic_period:
+                    raise PlatonusError("Журнал загрузился частично")
+                return ":".join(client.last_academic_period), entries
+        finally:
+            await client.close()
+
+    async def _student_journal(self, account):
+        _, entries = await self._load_student_grades(account)
+        subjects = {}
+        for entry in entries:
+            subjects.setdefault(entry.subject, []).append(entry)
+        return grade_data(account.profile.name, subjects, _grade_values)
+
     def _grade_accounts(self):
         path = Path(os.getenv("STUDENT_ACCOUNTS_PATH", "/app/accounts/students.json"))
         accounts = {"main": ("Мои оценки", "", "")}
@@ -182,10 +235,31 @@ class GradeViewsMixin:
         view = secrets.token_hex(6)
         context.user_data[f"grades:{account}"] = (view, name, subjects, period, complete)
         names = sorted(subjects, key=str.casefold)
-        keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton(subject[:60], callback_data=f"grade:{account}:{view}:{index}")]
+        buttons = [
+            [InlineKeyboardButton(subject_title(subject)[:60], callback_data=f"grade:{account}:{view}:{index}")]
             for index, subject in enumerate(names)
-        ]) if names else None
+        ]
+        if self._grade_mini_app.url:
+            mini_button = self._grade_mini_app.button(
+                update.effective_chat.id,
+                grade_data(name, {subject: subjects[subject] for subject in names}, _grade_values),
+            )
+            if mini_button is not None:
+                buttons.insert(0, [mini_button])
+        keyboard = InlineKeyboardMarkup(buttons) if buttons else None
+        if self.config.rich_grade_cards:
+            overview = build_grade_overview(
+                name, [(subject, _grade_values(subjects[subject])) for subject in names],
+                history_complete=complete,
+            )
+            params = {"chat_id": update.effective_chat.id, "rich_message": overview}
+            if keyboard is not None:
+                params["reply_markup"] = keyboard
+            try:
+                await context.bot.do_api_request("sendRichMessage", api_kwargs=params)
+                return
+            except TelegramError as exc:
+                LOGGER.warning("Сводка оценок недоступна: %s", type(exc).__name__)
         sections = [f"📊 <b>{h(name)} · текущий семестр</b>"]
         if not complete:
             sections.append("Часть истории недоступна. Открой /grades ещё раз позже.")
@@ -213,4 +287,13 @@ class GradeViewsMixin:
         ]
         if not complete:
             blocks.append("Часть истории журнала недоступна. Попробуй обновить /grades позже.")
+        if self.config.rich_grade_cards and complete:
+            try:
+                await send_grade_card(
+                    context.bot, update.effective_chat.id, name, subject, entries,
+                    _grade_values(entries), "\n\n".join(blocks[1:]),
+                )
+                return
+            except TelegramError as exc:
+                LOGGER.warning("Карточка оценок недоступна: %s", type(exc).__name__)
         await self._reply(update, "\n\n".join(blocks))
