@@ -26,6 +26,19 @@ def day_notice(mode: Mode | None) -> str | None:
     }.get(mode)
 
 
+def week_activity(target, mode_on):
+    monday = target - timedelta(days=target.weekday())
+    lessons, exams = [], []
+    for weekday in range(1, 8):
+        day = monday + timedelta(days=weekday - 1)
+        mode = mode_on(day)
+        if mode in (None, Mode.STUDY):
+            lessons.append(weekday)
+        elif mode in (Mode.EXAMS, Mode.ATTESTATION):
+            exams.append(day)
+    return monday, lessons, exams
+
+
 @dataclass(frozen=True)
 class Period:
     start: date

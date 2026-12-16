@@ -56,6 +56,28 @@ class Storage:
                 """
             )
 
+            self._migrate_grade_outbox()
+
+    def _migrate_grade_outbox(self) -> None:
+        self._connection.execute("BEGIN IMMEDIATE")
+        columns = {row["name"] for row in self._connection.execute("PRAGMA table_info(grade_outbox)")}
+        if "chat_id" in columns:
+            return
+        self._connection.execute("ALTER TABLE grade_outbox RENAME TO grade_outbox_legacy")
+        self._connection.execute("""
+            CREATE TABLE grade_outbox (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                text TEXT NOT NULL
+            )
+        """)
+        # Legacy messages belong to the owner, who may be configured outside SQLite.
+        self._connection.execute("""
+            INSERT INTO grade_outbox(id, chat_id, text)
+            SELECT id, 0, text FROM grade_outbox_legacy
+        """)
+        self._connection.execute("DROP TABLE grade_outbox_legacy")
+
     def close(self) -> None:
         with self._lock:
             self._connection.close()
@@ -234,10 +256,11 @@ class Storage:
             )
         return initialized, changes
 
-    def pending_grade_notifications(self, chat_id: int) -> list[tuple[int, str]]:
+    def pending_grade_notifications(self, chat_id: int, *, include_legacy: bool = False) -> list[tuple[int, str]]:
         with self._lock:
             return [tuple(row) for row in self._connection.execute(
-                "SELECT id, text FROM grade_outbox WHERE chat_id = ? ORDER BY id", (chat_id,)
+                "SELECT id, text FROM grade_outbox WHERE chat_id IN (?, ?) ORDER BY id",
+                (chat_id, 0 if include_legacy else chat_id),
             )]
 
     def mark_grade_notification_sent(self, notification_id: int) -> None:

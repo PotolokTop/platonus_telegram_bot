@@ -16,7 +16,7 @@ from telegram.constants import ChatAction, ChatType, ParseMode
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
 from telegram.request import HTTPXRequest
 
-from .academic_calendar import AcademicCalendar, AcademicCalendarMixin, Mode, day_notice
+from .academic_calendar import AcademicCalendar, AcademicCalendarMixin, Mode, day_notice, week_activity
 from .config import Config, ConfigError, PROJECT_DIR
 from .formatters import (
     format_date,
@@ -311,15 +311,7 @@ class BotRuntime(AcademicCalendarMixin, GradeViewsMixin, SemesterMixin, StudentF
         if not await self._require_owner(update):
             return
         target = self._now().date()
-        monday = target - timedelta(days=target.weekday())
-        study_days, exam_days = [], []
-        for weekday in range(1, 8):
-            day = monday + timedelta(days=weekday - 1)
-            mode = self.academic_mode(day)
-            if mode in (None, Mode.STUDY):
-                study_days.append(weekday)
-            elif mode in (Mode.EXAMS, Mode.ATTESTATION):
-                exam_days.append(day)
+        _, study_days, exam_days = week_activity(target, self.academic_mode)
         if not study_days and not exam_days:
             await self._reply(update, day_notice(self.academic_mode(target)))
             return
@@ -384,7 +376,7 @@ class BotRuntime(AcademicCalendarMixin, GradeViewsMixin, SemesterMixin, StudentF
             owner = self.owner_chat_id()
             async with self._grade_delivery_lock:
                 initialized, changes, entries = await self._check_grades(chat_id=owner)
-                if changes:
+                if changes or self.storage.pending_grade_notifications(owner, include_legacy=True):
                     await self._deliver_grade_notifications(context, owner)
                     return
             if not initialized:
@@ -476,7 +468,7 @@ class BotRuntime(AcademicCalendarMixin, GradeViewsMixin, SemesterMixin, StudentF
             await self._send(context.bot, owner, f"⚠️ Не удалось получить расписание: {h(exc)}")
 
     async def _deliver_grade_notifications(self, context, owner):
-        for notification_id, text in self.storage.pending_grade_notifications(owner):
+        for notification_id, text in self.storage.pending_grade_notifications(owner, include_legacy=True):
             await self._send(context.bot, owner, text)
             self.storage.mark_grade_notification_sent(notification_id)
 

@@ -168,6 +168,8 @@ def format_grade_changes(changes: list[GradeChange]) -> str:
         else:
             value = f"{h(change.old_value)} → <b>{h(entry.value)}</b>"
         label = dated_grade_caption(label_with_rating(entry.label, entry.rating_number))
+        if label in ("Итого", "Итоговая"):
+            label = "Итоговая оценка"
         blocks.append(f"<b>{h(entry.subject)}</b>\n{h(label)}\n{value}")
     return "\n\n".join(blocks)
 
