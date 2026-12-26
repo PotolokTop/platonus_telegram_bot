@@ -13,6 +13,7 @@ from telegram.error import TelegramError
 from .formatters import h
 from .grade_charts import build_grade_overview, send_grade_card, subject_title
 from .grade_mini_app import grade_data
+from .journal_columns import lesson_history_entry
 from .platonus import PlatonusClient, PlatonusError
 
 LOGGER = logging.getLogger(__name__)
@@ -81,7 +82,7 @@ def _control_dates(period):
 
 def format_grade_history(entries, period):
     dated = sorted(
-        (entry for entry in entries if entry.record_date),
+        (entry for entry in entries if lesson_history_entry(entry)),
         key=lambda entry: (entry.record_date, entry.lesson_group, entry.key),
         reverse=True,
     )

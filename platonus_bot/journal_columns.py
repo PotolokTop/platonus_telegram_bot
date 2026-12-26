@@ -30,3 +30,12 @@ def label_with_rating(label: str, rating: int | None) -> str:
 
 
 ADDITIONAL_MARK_LABEL = "Отметка журнала"
+
+
+def lesson_history_entry(entry):
+    # MarkType 2 is already represented by the RK summary. Keep raw
+    # snapshots intact so upgrading does not emit false removals.
+    return bool(entry.record_date) and not (
+        entry.rating_number in (1, 2)
+        and entry.label.endswith(" · " + ADDITIONAL_MARK_LABEL)
+    )

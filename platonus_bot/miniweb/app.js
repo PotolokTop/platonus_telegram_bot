@@ -3,7 +3,6 @@
 const app = window.Telegram?.WebApp;
 const host = document.querySelector("#subjects");
 const status = document.querySelector("#summary");
-const points = new Intl.NumberFormat("ru", { maximumFractionDigits: 2, roundingMode: "trunc" });
 function applyColorScheme() {
   if (app?.colorScheme === "light" || app?.colorScheme === "dark") {
     document.documentElement.style.colorScheme = app.colorScheme;
@@ -13,8 +12,6 @@ function applyColorScheme() {
 applyColorScheme();
 app?.onEvent("themeChanged", applyColorScheme);
 
-const scale = [[95,"A"],[90,"A−"],[85,"B+"],[80,"B"],[75,"B−"],[70,"C+"],[65,"C"],[60,"C−"],[55,"D+"],[50,"D"],[25,"FX"],[0,"F"]];
-
 function element(tag, text, style) {
   const node = document.createElement(tag);
   if (text !== undefined) node.textContent = text;
@@ -22,31 +19,98 @@ function element(tag, text, style) {
   return node;
 }
 
-function letter(score) {
-  return score === null ? "—" : scale.find(([min]) => score >= min)[1];
+function score(value) {
+  return Number.isFinite(value) ? value.toFixed(2) : "—";
 }
 
-function metric(label, score) {
-  const root = element("div", undefined, "metric");
-  const ring = element("div", undefined, "ring");
-  const value = element("span", score === null ? "—" : points.format(score), "ring-value");
-  ring.append(value);
-  root.append(element("span", label), ring, element("span", score === null ? "" : letter(score), "grade"));
-  if (score !== null) ring.style.setProperty("--arc", `hsl(${score * 1.22} 63% 48%)`);
-  function play() {
-    if (score === null || matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      ring.style.setProperty("--progress", `${score ?? 0}%`);
-      return;
+function gauge(value) {
+  const ring = element("div", undefined, "gauge");
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 120 120");
+  svg.setAttribute("aria-hidden", "true");
+  for (const part of ["track", "progress"]) {
+    const circle = document.createElementNS(ns, "circle");
+    for (const [key, val] of Object.entries({cx:60,cy:60,r:54,pathLength:100,class:part})) {
+      circle.setAttribute(key, val);
     }
-    const started = performance.now();
-    function frame(now) {
-      const t = Math.min((now - started) / 950, 1);
-      ring.style.setProperty("--progress", `${score * (1 - (1 - t) ** 3)}%`);
-      if (t < 1) requestAnimationFrame(frame);
+    if (part === "progress") {
+      const n = Math.max(0, Math.min(100, value || 0));
+      circle.setAttribute("stroke-dasharray", n + " 100");
+      if (!n) circle.setAttribute("visibility", "hidden");
     }
-    requestAnimationFrame(frame);
+    svg.append(circle);
   }
-  return {root, play};
+  ring.append(svg, element("strong", score(value)));
+  if (Number.isFinite(value)) ring.append(element("small", "%"));
+  return ring;
+}
+
+const modal = element("dialog", undefined, "journal");
+modal.setAttribute("aria-labelledby", "journal-title");
+document.body.append(modal);
+function dismiss() { modal.close(); }
+modal.addEventListener("click", event => {
+  if (event.target === modal) dismiss();
+});
+modal.addEventListener("close", () => {
+  modal.replaceChildren();
+  app?.BackButton?.offClick(dismiss);
+  app?.BackButton?.hide();
+});
+
+function lessonName(group) {
+  const code = (group || "").split("(")[0].trim().split("-").pop().toUpperCase();
+  return ({L:"Лекция", LAB:"Лабораторная работа", P:"Практика", S:"Семинар",
+    SRSP:"СРСП", SRСP:"СРСП"})[code] || group || "Занятие";
+}
+
+function openHistory(item) {
+  const panel = element("div", undefined, "sheet");
+  const top = element("div", undefined, "sheet-top");
+  const title = element("h3", item.title);
+  title.id = "journal-title";
+  const close = element("button", "×", "close");
+  close.setAttribute("aria-label", "Закрыть");
+  close.onclick = dismiss;
+  top.append(title, close);
+  panel.append(top);
+  if (item.tutors) panel.append(element("p",item.tutors,"byline"));
+  const stats = element("div", undefined, "stats");
+  for (const [name,value] of [["Рейтинг",item.rating],["Экзамен",item.exam],["Итог",item.final]]) {
+    const part = element("div", name);
+    part.append(element("strong", score(value)));
+    stats.append(part);
+  }
+  panel.append(stats);
+  const list = element("div", undefined, "records");
+  for (const rating of [1,2,null]) {
+    const rows = item.history.filter(r => ([1,2].includes(r.rating) ? r.rating : null) === rating);
+    if (!rows.length) continue;
+    const section = element("section");
+    const heading = element("h4", rating ? "РК " + rating : "Другие оценки");
+    if (rating) heading.append(element("span",score(item["rk"+rating])));
+    section.append(heading);
+    for (const record of rows) {
+      const row = element("div",undefined,"record");
+      const date = element("time",record.date.split("-").reverse().join("."));
+      date.dateTime = record.date;
+      const label = lessonName(record.group);
+      const kind = element("span",label);
+      const teacher = record.group?.match(/\(([^()]*)\)\s*$/)?.[1];
+      if (teacher && label !== record.group) kind.append(element("small",teacher));
+      row.append(date,kind,element("b",record.mark));
+      section.append(row);
+    }
+    list.append(section);
+  }
+  if (!item.history.length) list.append(element("p","Оценок с датами пока нет."));
+  panel.append(list);
+  modal.replaceChildren(panel);
+  modal.showModal();
+  panel.scrollTop = 0;
+  app?.BackButton?.onClick(dismiss);
+  app?.BackButton?.show();
 }
 
 function render(data) {
@@ -56,47 +120,33 @@ function render(data) {
   status.textContent = data.subjects.length
     ? `Итоги выставлены по ${finished} из ${data.subjects.length} предметов`
     : "В журнале пока нет оценок.";
-  data.subjects.forEach((item) => {
-    const subject = element("details", undefined, "subject");
-    const heading = element("summary");
-    const result = element("span", undefined, "subject-result");
-    if (item.final !== null) result.append(element("b", `${points.format(item.final)} · ${letter(item.final)}`));
-    else {
-      result.append(element("span", "—"));
-      result.setAttribute("aria-label", "Итог не выставлен");
-    }
-    heading.append(element("span", item.title, "subject-name"), result);
+  data.subjects.forEach((item, index) => {
+    const subject = element("article", undefined, "subject");
+    subject.style.setProperty("--delay", Math.min(index, 5) * 45 + "ms");
+    const value = item.center ?? item.final ?? item.rating;
+    const tone = value == null ? "#80909d" : value >= 90 ? "#2ecc71" :
+      value >= 75 ? "#22ae83" : value >= 50 ? "#cc8315" : "#d74444";
+    subject.style.setProperty("--tone", tone);
+    const heading = element("h2");
+    heading.append(element("span", item.title));
+    subject.append(heading);
+    if (item.tutors) subject.append(element("p", item.tutors, "tutors"));
     const card = element("div", undefined, "card");
-    const grid = element("div", undefined, "rings");
-    const metrics = [["РК1", item.rk1], ["РК2", item.rk2], ["Экзамен", item.exam]].map(([label, value]) => metric(label, value));
-    grid.append(...metrics.map(entry => entry.root));
-    card.append(grid);
-    if (item.history.length) {
-      const history = element("details", undefined, "history");
-      history.append(element("summary", "История оценок"));
-      for (const rating of [1, 2, null]) {
-        const entries = item.history.filter(record => (record.rating === 1 || record.rating === 2 ? record.rating : null) === rating);
-        if (!entries.length) continue;
-        history.append(element("h3", rating ? `РК${rating}` : "Без номера РК"));
-        const list = element("ul");
-        for (const record of entries) {
-          const row = element("li");
-          const date = element("time", record.date.slice(5).split("-").reverse().join("."));
-          date.dateTime = record.date;
-          row.append(date, element("b", record.mark), element("span", record.group));
-          list.append(row);
-        }
-        history.append(list);
-      }
-      card.append(history);
+    card.append(gauge(value));
+    const grid = element("dl");
+    for (const [key, name] of [["avg1","Ср. тек. 1"],["avg2","Ср. тек. 2"],["rk1","РК 1"],
+                                ["rk2","РК 2"],["rating","Рейтинг"],["exam","Экзамен"]]) {
+      const cell = element("div");
+      cell.append(element("dt", name), element("dd", score(item[key])));
+      grid.append(cell);
     }
-    subject.append(heading, card);
-    let played = false;
-    subject.addEventListener("toggle", () => {
-      if (!subject.open || played) return;
-      played = true;
-      metrics.forEach(entry => entry.play());
-    });
+    card.append(grid);
+    const open = element("button", "История оценок", "open-history");
+    open.setAttribute("aria-label", "История оценок · " + item.title);
+    open.setAttribute("aria-haspopup", "dialog");
+    open.onclick = () => openHistory(item);
+    card.append(open);
+    subject.append(card);
     host.append(subject);
   });
 }
