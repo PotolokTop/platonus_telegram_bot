@@ -1038,7 +1038,10 @@ class PlatonusClient:
                     if not self.grade_history_complete:
                         break
 
-        unique = {entry.key: entry for entry in entries}
+        from dataclasses import replace
+        tutors = {row.get("subjectName"): _as_text(row.get("tutorList"))
+                  for row in subjects if isinstance(row, Mapping)}
+        unique = {entry.key: replace(entry, tutors=tutors.get(entry.subject, "")) for entry in entries}
         return sorted(
             unique.values(), key=lambda item: (item.subject.casefold(), item.label, item.key)
         )

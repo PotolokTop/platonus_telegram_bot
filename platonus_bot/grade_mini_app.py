@@ -18,6 +18,7 @@ from telegram.error import TelegramError
 
 from .platonus import PlatonusError
 
+from .journal_columns import lesson_history_entry
 from .grade_charts import score_value, subject_title
 
 LOGGER = logging.getLogger(__name__)
@@ -60,6 +61,10 @@ def grade_data(student, subjects, grade_values):
         exam = number(values.get("Экзамен"))
         result.append({
             "title": subject_title(subject),
+            "tutors": next((e.tutors for e in entries if e.tutors), ""),
+            **{key: number(next((e.value for e in entries if e.label == label), None))
+               for key, label in (("avg1", "Ср.тек. 1"), ("avg2", "Ср.тек. 2"),
+                                  ("rating", "Рейтинг"), ("center", "centerMark"))},
             "rk1": number(values.get("РК 1")),
             "rk2": number(values.get("РК 2")),
             "exam": None if exam == 0 and final is None else exam,
@@ -68,7 +73,7 @@ def grade_data(student, subjects, grade_values):
                 {"date": entry.record_date, "mark": entry.value,
                  "rating": entry.rating_number, "group": entry.lesson_group}
                 for entry in sorted(entries, key=lambda entry: entry.record_date, reverse=True)
-                if entry.record_date
+                if lesson_history_entry(entry)
             ],
         })
     return {"student": student, "subjects": result}

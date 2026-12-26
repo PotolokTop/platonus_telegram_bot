@@ -54,6 +54,7 @@ class GradeEntry:
     record_date: str = ""
     rating_number: int | None = None
     lesson_group: str = ""
+    tutors: str = ""
 
 
 @dataclass(frozen=True, slots=True)
